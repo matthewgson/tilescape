@@ -1,0 +1,11 @@
+# Settings for the recording: the defaults, with room for the caption at the bottom.
+[mode.main.binding]
+[gaps]
+inner.horizontal = 14
+inner.vertical = 14
+outer.left = 18
+outer.right = 18
+outer.top = 14
+outer.bottom = 92
+[border]
+width = 3

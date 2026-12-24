@@ -1,0 +1,1198 @@
+//! The state of every monitor, workspace and window, and what each command does to it.
+//!
+//! This is the single source of truth. Commands change it at once, without asking any app; what
+//! macOS reports later is reconciled against it. No macOS calls here, so all of it is testable.
+
+use crate::command::{Command, MonRef, Word, WsRef};
+use crate::config::Config;
+use crate::geom::{Axis, Dir, Point, Rect};
+use crate::tree::{Spacing, Tree, Wid};
+use std::collections::HashMap;
+use std::time::{Duration, Instant};
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Monitor {
+    pub id: u32,
+    /// Stable across reconnects.
+    pub key: String,
+    pub name: String,
+    pub builtin: bool,
+    pub main: bool,
+    pub frame: Rect,
+    /// `frame` without the menu bar, notch and Dock.
+    pub visible: Rect,
+}
+
+impl Monitor {
+    /// AeroSpace's monitor patterns: `main`, `built-in`, or part of the name.
+    pub fn matches(&self, pattern: &str) -> bool {
+        match pattern {
+            "main" => self.main,
+            "secondary" => !self.main,
+            "built-in" => self.builtin,
+            p => {
+                let p = p.trim_start_matches('^').trim_end_matches('$').to_lowercase();
+                self.name.to_lowercase().contains(&p)
+            }
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Kind {
+    Tile,
+    Float,
+}
+
+/// What an app's worker reports about one window.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Report {
+    pub id: Wid,
+    pub kind: Kind,
+    pub title: String,
+    pub frame: Rect,
+    pub minimized: bool,
+    pub native_full: bool,
+}
+
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct App {
+    pub name: String,
+    pub bundle: String,
+    pub hidden: bool,
+}
+
+#[derive(Clone, Debug)]
+pub struct Win {
+    pub pid: i32,
+    pub ws: String,
+    pub title: String,
+    pub kind: Kind,
+    /// Where a floating window belongs, in global points.
+    pub float: Rect,
+    pub minimized: bool,
+    pub native_full: bool,
+    pub full: bool,
+}
+
+#[derive(Clone, Debug)]
+pub struct Ws {
+    pub name: String,
+    pub tree: Tree,
+    pub floats: Vec<Wid>,
+    pub mon: u32,
+    /// Key of the monitor the user last put it on, to go back to when that monitor returns.
+    home: Option<String>,
+    /// The last focused window, tiled or floating.
+    recent: Option<Wid>,
+}
+
+/// A window on screen.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Shown {
+    pub wid: Wid,
+    pub rect: Rect,
+    pub mon: u32,
+    pub float: bool,
+}
+
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Placement {
+    /// Bottom to top.
+    pub shown: Vec<Shown>,
+    /// Windows of hidden workspaces, tucked into a screen corner.
+    pub parked: Vec<(Wid, Rect)>,
+}
+
+/// Things a command asks the outside world to do.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Effect {
+    /// Give the keyboard to the focused window even if the focus did not change.
+    Refocus,
+    Close(Wid),
+    NativeFullscreen(Wid),
+    Minimize(Wid),
+    Exec(String),
+    Mouse { window: bool, lazy: bool },
+    ModeChanged,
+    Reload,
+    EnabledChanged,
+    Quit,
+}
+
+/// What to make of macOS saying a window has the keyboard.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Verdict {
+    /// Nothing changed, or an echo of an earlier request.
+    Ignore,
+    Accepted,
+    /// macOS picked it on its own; put the focus back.
+    Reject,
+}
+
+/// How long echoes of our own focus requests, and of windows closing, can keep arriving.
+const ECHO: Duration = Duration::from_millis(600);
+
+pub struct World {
+    pub cfg: Config,
+    pub mons: Vec<Monitor>,
+    pub wss: Vec<Ws>,
+    pub wins: HashMap<Wid, Win>,
+    pub apps: HashMap<i32, App>,
+    /// Smallest sizes that windows turned out to accept.
+    pub mins: HashMap<Wid, (f64, f64)>,
+    /// The workspace on each monitor.
+    active: HashMap<u32, String>,
+    focus_ws: String,
+    prev_ws: String,
+    prev_win: Option<Wid>,
+    pub mode: String,
+    pub enabled: bool,
+    asked: Vec<(Wid, Instant)>,
+    guard: Option<Instant>,
+}
+
+impl World {
+    pub fn new(cfg: Config, mons: Vec<Monitor>) -> World {
+        let mut w = World {
+            cfg,
+            mons: vec![],
+            wss: vec![],
+            wins: HashMap::new(),
+            apps: HashMap::new(),
+            mins: HashMap::new(),
+            active: HashMap::new(),
+            focus_ws: String::new(),
+            prev_ws: String::new(),
+            prev_win: None,
+            mode: "main".into(),
+            enabled: true,
+            asked: vec![],
+            guard: None,
+        };
+        w.set_monitors(mons);
+        w
+    }
+
+    // --- Lookups ----------------------------------------------------------------------------
+
+    pub fn focused_ws(&self) -> &str {
+        &self.focus_ws
+    }
+    pub fn previous_ws(&self) -> &str {
+        &self.prev_ws
+    }
+    pub fn ws(&self, name: &str) -> Option<&Ws> {
+        self.wss.iter().find(|w| w.name == name)
+    }
+    fn ws_mut(&mut self, name: &str) -> &mut Ws {
+        if self.ws(name).is_none() {
+            let mon = self.wanted_monitor(name, None).unwrap_or(self.ws(&self.focus_ws).map_or(self.mons[0].id, |w| w.mon));
+            let ws = Ws { name: name.into(), tree: self.blank_tree(mon), floats: vec![], mon, home: None, recent: None };
+            self.wss.push(ws);
+            self.sort();
+        }
+        self.wss.iter_mut().find(|w| w.name == name).expect("just made")
+    }
+    pub fn mon(&self, id: u32) -> &Monitor {
+        self.mons.iter().find(|m| m.id == id).unwrap_or(&self.mons[0])
+    }
+    pub fn active_on(&self, mon: u32) -> &str {
+        self.active.get(&mon).map_or("", |s| s)
+    }
+    pub fn visible(&self, ws: &str) -> bool {
+        self.active.values().any(|a| a == ws)
+    }
+    pub fn occupied(&self, ws: &Ws) -> bool {
+        !ws.floats.is_empty() || !ws.tree.windows().is_empty()
+    }
+    pub fn focused_monitor(&self) -> u32 {
+        self.ws(&self.focus_ws).map_or(self.mons[0].id, |w| w.mon)
+    }
+    /// The window that commands act on.
+    pub fn focused(&self) -> Option<Wid> {
+        self.recent_in(&self.focus_ws)
+    }
+    pub fn recent_in(&self, ws: &str) -> Option<Wid> {
+        let ws = self.ws(ws)?;
+        ws.recent.filter(|w| self.on_desk(*w)).or_else(|| ws.tree.recent()).or_else(|| ws.floats.iter().rev().copied().find(|w| self.on_desk(*w)))
+    }
+    /// Present on its workspace: not minimized, hidden or in native full screen.
+    fn on_desk(&self, wid: Wid) -> bool {
+        self.wins.get(&wid).is_some_and(|w| !w.minimized && !w.native_full && !self.apps.get(&w.pid).is_some_and(|a| a.hidden))
+    }
+    pub fn monitor_at(&self, p: Point) -> u32 {
+        let far = |m: &Monitor| {
+            let (dx, dy) = ((m.frame.x - p.x).max(p.x - m.frame.right()).max(0.0), (m.frame.y - p.y).max(p.y - m.frame.bottom()).max(0.0));
+            dx * dx + dy * dy
+        };
+        self.mons.iter().min_by(|a, b| far(a).total_cmp(&far(b))).expect("at least one monitor").id
+    }
+
+    fn blank_tree(&self, mon: u32) -> Tree {
+        let v = self.mon(mon).visible;
+        let axis = self.cfg.root_axis.unwrap_or(if v.w >= v.h { Axis::H } else { Axis::V });
+        Tree::new(axis, self.cfg.root_layout)
+    }
+    fn sort(&mut self) {
+        let order = &self.cfg.persistent;
+        let rank = |n: &str| order.iter().position(|p| p == n).unwrap_or(usize::MAX);
+        self.wss.sort_by(|a, b| rank(&a.name).cmp(&rank(&b.name)).then_with(|| a.name.cmp(&b.name)));
+    }
+
+    // --- Monitors ---------------------------------------------------------------------------
+
+    /// The monitor a workspace is pinned to, or the one it calls home.
+    fn wanted_monitor(&self, ws: &str, home: Option<&str>) -> Option<u32> {
+        let pinned = self.cfg.assign.iter().find(|a| a.0 == ws).and_then(|a| a.1.iter().find_map(|p| self.mons.iter().find(|m| m.matches(p))));
+        pinned.or_else(|| self.mons.iter().find(|m| Some(m.key.as_str()) == home)).map(|m| m.id)
+    }
+
+    /// Displays changed. Workspaces go home when their monitor returns, and move to the main
+    /// monitor when it leaves; each monitor keeps showing what it showed.
+    pub fn set_monitors(&mut self, mut mons: Vec<Monitor>) {
+        if mons.is_empty() {
+            return; // Asleep: keep everything until a display is back.
+        }
+        mons.sort_by(|a, b| (a.frame.x, a.frame.y).partial_cmp(&(b.frame.x, b.frame.y)).expect("finite"));
+        let was: HashMap<String, String> = self.mons.iter().filter_map(|m| Some((m.key.clone(), self.active.get(&m.id)?.clone()))).collect();
+        let old = std::mem::replace(&mut self.mons, mons);
+        for name in self.cfg.persistent.clone() {
+            self.ws_mut(&name);
+        }
+        let main = self.mons.iter().find(|m| m.main).unwrap_or(&self.mons[0]).id;
+        for i in 0..self.wss.len() {
+            let ws = &self.wss[i];
+            let stay = || {
+                let key = &old.iter().find(|m| m.id == ws.mon)?.key;
+                self.mons.iter().find(|m| m.key == *key).map(|m| m.id)
+            };
+            let mon = self.wanted_monitor(&ws.name, ws.home.as_deref()).or_else(stay).unwrap_or(main);
+            if let Some(from) = old.iter().find(|m| m.id == ws.mon).filter(|m| m.id != mon).map(|m| m.frame) {
+                let to = self.mon(mon).visible;
+                for f in self.wss[i].floats.clone() {
+                    self.wins.entry(f).and_modify(|w| w.float = w.float.offset(to.x - from.x, to.y - from.y).clamp_into(&to));
+                }
+            }
+            self.wss[i].mon = mon;
+        }
+        self.active.clear();
+        let ids: Vec<(u32, String)> = self.mons.iter().map(|m| (m.id, m.key.clone())).collect();
+        for (id, key) in ids {
+            let here = |w: &&Ws| w.mon == id;
+            let keep = was.get(&key).filter(|n| self.ws(n).is_some_and(|w| w.mon == id)).cloned();
+            let focused = Some(self.focus_ws.clone()).filter(|n| self.ws(n).is_some_and(|w| w.mon == id));
+            let any = || {
+                let mine = || self.wss.iter().filter(here);
+                mine().find(|w| self.occupied(w)).or_else(|| mine().next()).map(|w| w.name.clone())
+            };
+            let pick = keep.or(focused).or_else(any).unwrap_or_else(|| self.spare_ws());
+            self.ws_mut(&pick).mon = id;
+            self.active.insert(id, pick);
+        }
+        if !self.visible(&self.focus_ws) {
+            self.focus_ws = self.active[&main].clone();
+        }
+        if self.prev_ws.is_empty() {
+            self.prev_ws = self.focus_ws.clone();
+        }
+    }
+
+    /// An empty workspace that no monitor shows. Named ones first, so it has a key binding.
+    fn spare_ws(&self) -> String {
+        let free = |w: &&Ws| !self.visible(&w.name) && !self.occupied(w) && !self.cfg.assign.iter().any(|a| a.0 == w.name);
+        self.wss.iter().rev().find(free).map(|w| w.name.clone()).unwrap_or_else(|| {
+            (1..).map(|n: u32| n.to_string()).find(|n| self.ws(n).is_none()).expect("numbers never run out")
+        })
+    }
+
+    fn find_monitor(&self, to: &MonRef, wrap: bool) -> Option<u32> {
+        let here = self.focused_monitor();
+        let i = self.mons.iter().position(|m| m.id == here)?;
+        let n = self.mons.len();
+        let step = |forward: bool| match (forward, wrap) {
+            (true, true) => Some((i + 1) % n),
+            (false, true) => Some((i + n - 1) % n),
+            (true, false) => Some(i + 1).filter(|j| *j < n),
+            (false, false) => i.checked_sub(1),
+        };
+        let found = match to {
+            MonRef::Next => step(true).map(|j| self.mons[j].id),
+            MonRef::Prev => step(false).map(|j| self.mons[j].id),
+            MonRef::Name(p) => self.mons.iter().find(|m| m.matches(p)).map(|m| m.id),
+            MonRef::Dir(d) => {
+                let c = self.mon(here).frame.center();
+                let others = self.mons.iter().filter(|m| m.id != here);
+                let near = others.filter_map(|m| Some((d.distance(c, m.frame.center())?, m.id))).min_by(|a, b| a.0.total_cmp(&b.0));
+                near.map(|x| x.1).or_else(|| if wrap { step(d.forward()).map(|j| self.mons[j].id) } else { None })
+            }
+        };
+        found.filter(|m| *m != here)
+    }
+
+    // --- Windows coming, going and changing -------------------------------------------------
+
+    /// Take in the complete list of an app's windows. Returns those that are new.
+    pub fn sync_app(&mut self, pid: i32, list: &[Report], now: Instant) -> Vec<Wid> {
+        let mut gone: Vec<Wid> = self.wins.iter().filter(|(id, w)| w.pid == pid && !list.iter().any(|r| r.id == **id)).map(|(id, _)| *id).collect();
+        let mut fresh = vec![];
+        for r in list {
+            if self.wins.contains_key(&r.id) {
+                self.update(r);
+                continue;
+            }
+            // Another native tab of the same window: it takes over the place of the one it hides.
+            let tab = gone.iter().position(|g| self.wins[g].kind == r.kind && self.last_rect(*g).is_some_and(|o| o.near(&r.frame, 3.0)));
+            if let Some(i) = tab {
+                self.replace(gone.swap_remove(i), r);
+                continue;
+            }
+            self.adopt(pid, r);
+            fresh.push(r.id);
+        }
+        for g in gone {
+            self.remove(g, now);
+        }
+        fresh
+    }
+
+    fn last_rect(&self, wid: Wid) -> Option<Rect> {
+        let w = self.wins.get(&wid)?;
+        if w.kind == Kind::Float { Some(w.float) } else { self.ws(&w.ws)?.tree.rect(wid) }
+    }
+
+    fn update(&mut self, r: &Report) {
+        let w = self.wins.get_mut(&r.id).expect("known");
+        w.title.clone_from(&r.title);
+        w.minimized = r.minimized;
+        w.native_full = r.native_full;
+        self.refresh_presence(r.id);
+    }
+
+    fn refresh_presence(&mut self, wid: Wid) {
+        let present = self.on_desk(wid);
+        if let Some(ws) = self.wins.get(&wid).map(|w| w.ws.clone()) {
+            self.ws_mut(&ws).tree.set_absent(wid, !present);
+        }
+    }
+
+    fn adopt(&mut self, pid: i32, r: &Report) {
+        // A saved layout may already have a place for it.
+        let saved = self.wss.iter().find_map(|w| {
+            let kind = if w.tree.contains(r.id) { Kind::Tile } else if w.floats.contains(&r.id) { Kind::Float } else { return None };
+            Some((w.name.clone(), kind))
+        });
+        let (ws, kind) = saved.clone().unwrap_or_else(|| (self.focus_ws.clone(), r.kind));
+        let area = self.mon(self.ws(&ws).map_or(0, |w| w.mon)).visible;
+        self.wins.insert(
+            r.id,
+            Win {
+                pid,
+                ws: ws.clone(),
+                title: r.title.clone(),
+                kind,
+                float: r.frame.clamp_into(&area),
+                minimized: r.minimized,
+                native_full: r.native_full,
+                full: false,
+            },
+        );
+        if saved.is_none() {
+            let how = self.cfg.insert;
+            let w = self.ws_mut(&ws);
+            match kind {
+                Kind::Tile => w.tree.insert(r.id, how),
+                Kind::Float => w.floats.push(r.id),
+            }
+        }
+        self.refresh_presence(r.id);
+    }
+
+    fn replace(&mut self, old: Wid, r: &Report) {
+        let mut w = self.wins.remove(&old).expect("known");
+        let ws = self.ws_mut(&w.ws);
+        ws.tree.replace(old, r.id);
+        ws.floats.iter_mut().filter(|f| **f == old).for_each(|f| *f = r.id);
+        if ws.recent == Some(old) {
+            ws.recent = Some(r.id);
+        }
+        w.title.clone_from(&r.title);
+        self.wins.insert(r.id, w);
+        if let Some(m) = self.mins.remove(&old) {
+            self.mins.insert(r.id, m);
+        }
+        self.update(r);
+    }
+
+    pub fn remove(&mut self, wid: Wid, now: Instant) {
+        if self.focused() == Some(wid) {
+            // macOS now gives the keyboard to some other window of the app, maybe on another
+            // workspace. Do not follow it there.
+            self.guard = Some(now + ECHO);
+        }
+        let Some(w) = self.wins.remove(&wid) else { return };
+        self.mins.remove(&wid);
+        let ws = self.ws_mut(&w.ws);
+        ws.tree.remove(wid);
+        ws.floats.retain(|f| *f != wid);
+        if ws.recent == Some(wid) {
+            ws.recent = None;
+        }
+        self.tidy();
+    }
+
+    /// At startup, tile a window on the monitor it is on instead of the focused one.
+    pub fn keep_on_monitor(&mut self, wid: Wid, frame: Rect) {
+        let mon = self.monitor_at(frame.center());
+        if self.wins.get(&wid).is_some_and(|w| self.ws(&w.ws).is_some_and(|s| s.mon != mon)) {
+            let here = self.active_on(mon).to_string();
+            self.send_to_ws(wid, &here, false);
+        }
+    }
+
+    /// Run a window rule's command on the window it matched.
+    pub fn apply_to(&mut self, wid: Wid, cmd: &Command) {
+        match cmd {
+            Command::ToWorkspace { to: WsRef::Name(n), .. } => self.send_to_ws(wid, n, false),
+            Command::Layout(w) if w[..] == [Word::Floating] => self.set_kind(wid, Kind::Float),
+            Command::Layout(w) if w[..] == [Word::Tiling] => self.set_kind(wid, Kind::Tile),
+            _ => {}
+        }
+    }
+
+    pub fn app_gone(&mut self, pid: i32, now: Instant) {
+        self.sync_app(pid, &[], now);
+        self.apps.remove(&pid);
+    }
+
+    pub fn app_hidden(&mut self, pid: i32, hidden: bool, now: Instant) {
+        if self.apps.get(&pid).is_none_or(|a| a.hidden == hidden) {
+            return;
+        }
+        if hidden && self.focused().is_some_and(|f| self.wins[&f].pid == pid) {
+            self.guard = Some(now + ECHO);
+        }
+        self.apps.entry(pid).and_modify(|a| a.hidden = hidden);
+        let mine: Vec<Wid> = self.wins.iter().filter(|(_, w)| w.pid == pid).map(|(id, _)| *id).collect();
+        mine.into_iter().for_each(|w| self.refresh_presence(w));
+    }
+
+    /// Forget empty workspaces that are neither persistent nor on screen.
+    fn tidy(&mut self) {
+        let keep: Vec<bool> = self
+            .wss
+            .iter()
+            .map(|w| self.occupied(w) || self.visible(&w.name) || self.cfg.persistent.contains(&w.name))
+            .collect();
+        let mut k = keep.into_iter();
+        self.wss.retain(|_| k.next().expect("same length"));
+    }
+
+    // --- Focus ------------------------------------------------------------------------------
+
+    /// Make `wid` the focused window, showing its workspace if need be.
+    fn focus_window(&mut self, wid: Wid) {
+        let Some(name) = self.wins.get(&wid).map(|w| w.ws.clone()) else { return };
+        let before = self.focused();
+        if name != self.focus_ws {
+            self.show(&name);
+        }
+        let ws = self.ws_mut(&name);
+        ws.recent = Some(wid);
+        ws.tree.touch(wid);
+        if ws.floats.contains(&wid) {
+            ws.floats.retain(|f| *f != wid);
+            ws.floats.push(wid);
+        }
+        for (id, w) in &mut self.wins {
+            w.full &= *id == wid || w.ws != name; // full screen ends when focus moves on
+        }
+        if before != Some(wid) {
+            self.prev_win = before.or(self.prev_win);
+        }
+    }
+
+    /// Bring a workspace on screen, on its own monitor, and focus it.
+    fn show(&mut self, name: &str) {
+        let mon = self.ws_mut(name).mon;
+        self.active.insert(mon, name.to_string());
+        if self.focus_ws != name {
+            self.prev_ws = std::mem::replace(&mut self.focus_ws, name.to_string());
+        }
+        self.tidy();
+    }
+
+    /// Tilescape itself just asked macOS to focus `wid`.
+    pub fn asked_focus(&mut self, wid: Wid, now: Instant) {
+        self.asked.retain(|a| now.duration_since(a.1) < ECHO && a.0 != wid);
+        self.asked.push((wid, now));
+    }
+
+    /// macOS says `wid` has the keyboard. `alive` tells whether the window we think is focused
+    /// still exists: if it does not, macOS chose `wid` by itself and nobody asked for it.
+    pub fn native_focus(&mut self, wid: Wid, alive: bool, now: Instant) -> Verdict {
+        let Some(win) = self.wins.get(&wid) else { return Verdict::Ignore };
+        let ws = win.ws.clone();
+        if self.focused() == Some(wid) && self.focus_ws == ws {
+            self.asked.clear();
+            return Verdict::Ignore;
+        }
+        // While several requests are in flight, their answers arrive one by one. Only the last
+        // request counts.
+        if self.asked.iter().any(|a| a.0 == wid && now.duration_since(a.1) < ECHO) {
+            return Verdict::Ignore;
+        }
+        let forced = !alive || self.guard.is_some_and(|g| now < g);
+        if forced && !self.visible(&ws) {
+            return Verdict::Reject;
+        }
+        self.focus_window(wid);
+        Verdict::Accepted
+    }
+
+    // --- Commands ---------------------------------------------------------------------------
+
+    fn resolve_ws(&self, to: &WsRef) -> Option<String> {
+        if let WsRef::Name(n) = to {
+            return Some(n.clone());
+        }
+        let mon = self.focused_monitor();
+        let here: Vec<&Ws> = self.wss.iter().filter(|w| w.mon == mon && (self.occupied(w) || w.name == self.focus_ws)).collect();
+        let i = here.iter().position(|w| w.name == self.focus_ws)?;
+        let j = if *to == WsRef::Next { i + 1 } else { i.wrapping_sub(1) };
+        here.get(j).map(|w| w.name.clone())
+    }
+
+    fn send_to_ws(&mut self, wid: Wid, name: &str, follow: bool) {
+        let Some(w) = self.wins.get(&wid) else { return };
+        let (from, kind) = (w.ws.clone(), w.kind);
+        if from == name {
+            return;
+        }
+        let was = self.mon(self.ws(&from).map_or(0, |w| w.mon)).visible;
+        let to_mon = self.ws_mut(name).mon;
+        let to = self.mon(to_mon).visible;
+        let how = self.cfg.insert;
+        let old = self.ws_mut(&from);
+        old.tree.remove(wid);
+        old.floats.retain(|f| *f != wid);
+        if old.recent == Some(wid) {
+            old.recent = None;
+        }
+        let new = self.ws_mut(name);
+        match kind {
+            Kind::Tile => new.tree.insert(wid, how),
+            Kind::Float => new.floats.push(wid),
+        }
+        new.recent = Some(wid);
+        new.tree.touch(wid);
+        let w = self.wins.get_mut(&wid).expect("known");
+        w.ws = name.into();
+        w.full = false;
+        if kind == Kind::Float {
+            w.float = w.float.offset(to.x - was.x, to.y - was.y).clamp_into(&to);
+        }
+        self.refresh_presence(wid);
+        if follow {
+            self.focus_window(wid);
+        }
+        self.tidy();
+    }
+
+    fn ws_to_monitor(&mut self, name: &str, mon: u32) {
+        let from = self.ws_mut(name).mon;
+        if from == mon {
+            return;
+        }
+        let (a, b) = (self.mon(from).visible, self.mon(mon).visible);
+        let key = self.mon(mon).key.clone();
+        for f in self.ws_mut(name).floats.clone() {
+            self.wins.entry(f).and_modify(|w| w.float = w.float.offset(b.x - a.x, b.y - a.y).clamp_into(&b));
+        }
+        let ws = self.ws_mut(name);
+        ws.mon = mon;
+        ws.home = Some(key);
+        if self.active_on(from) == name {
+            // The monitor it left shows its next workspace, preferably one with windows.
+            let mine = || self.wss.iter().filter(|w| w.mon == from && w.name != name);
+            let prev = mine().find(|w| w.name == self.prev_ws);
+            let next = prev.or_else(|| mine().find(|w| self.occupied(w))).or_else(|| mine().next()).map(|w| w.name.clone());
+            let next = next.unwrap_or_else(|| self.spare_ws());
+            self.ws_mut(&next).mon = from;
+            self.active.insert(from, next);
+            self.active.insert(mon, name.into());
+        }
+    }
+
+    /// The nearest window in `dir` by position, for when a floating window is involved.
+    fn nearest(&self, from: Wid, dir: Dir) -> Option<Wid> {
+        let ws = self.ws(&self.focus_ws)?;
+        let at = self.last_rect(from)?.center();
+        let all = ws.tree.present_windows().into_iter().chain(ws.floats.iter().copied().filter(|f| self.on_desk(*f)));
+        let near = all.filter(|w| *w != from).filter_map(|w| Some((dir.distance(at, self.last_rect(w)?.center())?, w)));
+        near.min_by(|a, b| a.0.total_cmp(&b.0)).map(|n| n.1)
+    }
+
+    pub fn run(&mut self, cmd: &Command) -> Result<Vec<Effect>, String> {
+        let mut fx = vec![];
+        let focused = self.focused();
+        let here = self.focus_ws.clone();
+        let need = || focused.ok_or_else(|| "no window is focused".to_string());
+        match cmd {
+            Command::Focus(d) => {
+                let wid = need()?;
+                let tiled = self.wins[&wid].kind == Kind::Tile;
+                let next = tiled.then(|| self.ws(&here)?.tree.look(wid, *d)).flatten();
+                if let Some(n) = next.or_else(|| self.nearest(wid, *d).filter(|n| !tiled || self.wins[n].kind == Kind::Float)) {
+                    self.focus_window(n);
+                }
+            }
+            Command::FocusWindow(id) => {
+                if !self.wins.contains_key(id) {
+                    return Err(format!("there is no window {id}"));
+                }
+                self.focus_window(*id);
+                fx.push(Effect::Refocus);
+            }
+            Command::FocusCycle(forward) => {
+                let all = self.ws(&here).map_or(vec![], |w| w.tree.present_windows());
+                let i = all.iter().position(|w| Some(*w) == focused).unwrap_or(0) + all.len();
+                if !all.is_empty() {
+                    self.focus_window(all[if *forward { i + 1 } else { i - 1 } % all.len()]);
+                }
+            }
+            Command::FocusBack => {
+                if let Some(p) = self.prev_win.filter(|p| self.on_desk(*p)) {
+                    self.focus_window(p);
+                }
+            }
+            Command::FocusMonitor(to, wrap) => {
+                if let Some(m) = self.find_monitor(to, *wrap) {
+                    let there = self.active_on(m).to_string();
+                    self.show(&there);
+                }
+            }
+            Command::Move(d) => {
+                let wid = need()?;
+                if self.wins[&wid].kind == Kind::Float {
+                    let area = self.cfg.area(self.mon(self.focused_monitor()));
+                    let step = if d.forward() { 50.0 } else { -50.0 };
+                    let (dx, dy) = if d.axis() == Axis::H { (step, 0.0) } else { (0.0, step) };
+                    self.wins.entry(wid).and_modify(|w| w.float = w.float.offset(dx, dy).clamp_into(&area));
+                } else {
+                    self.ws_mut(&here).tree.shift(wid, *d);
+                }
+            }
+            Command::Join(d) => {
+                self.ws_mut(&here).tree.join(need()?, *d);
+            }
+            Command::Resize(dim, by) => {
+                self.ws_mut(&here).tree.resize(need()?, *dim, *by);
+            }
+            Command::Workspace { to, back } => {
+                if let Some(name) = self.resolve_ws(to) {
+                    if name != here {
+                        self.show(&name);
+                    } else if *back {
+                        return self.run(&Command::WorkspaceBack);
+                    }
+                }
+            }
+            Command::WorkspaceBack => self.show(&self.prev_ws.clone()),
+            Command::ToWorkspace { to, window, follow } => {
+                let wid = window.map_or_else(need, Ok)?;
+                if !self.wins.contains_key(&wid) {
+                    return Err(format!("there is no window {wid}"));
+                }
+                if let Some(name) = self.resolve_ws(to) {
+                    self.send_to_ws(wid, &name, *follow);
+                }
+            }
+            Command::ToMonitor { to, wrap, follow } => {
+                let wid = need()?;
+                if let Some(m) = self.find_monitor(to, *wrap) {
+                    let there = self.active_on(m).to_string();
+                    self.send_to_ws(wid, &there, *follow);
+                }
+            }
+            Command::WorkspaceToMonitor { to, wrap } => {
+                if self.cfg.assign.iter().any(|a| a.0 == here) && self.wanted_monitor(&here, None).is_some() {
+                    return Err(format!("workspace {here} is pinned to its monitor"));
+                }
+                if let Some(m) = self.find_monitor(to, *wrap) {
+                    self.ws_to_monitor(&here, m);
+                }
+            }
+            Command::Layout(words) => self.layout(focused, words)?,
+            Command::Flatten => self.ws_mut(&here).tree.flatten_all(),
+            Command::Balance => self.ws_mut(&here).tree.balance(),
+            Command::Fullscreen(on) => {
+                let w = self.wins.get_mut(&need()?).expect("known");
+                w.full = on.unwrap_or(!w.full);
+            }
+            Command::NativeFullscreen => fx.push(Effect::NativeFullscreen(need()?)),
+            Command::Minimize => fx.push(Effect::Minimize(need()?)),
+            Command::Close => fx.push(Effect::Close(need()?)),
+            Command::CloseOthers => {
+                let keep = need()?;
+                let ws = self.ws(&here).expect("focused");
+                fx.extend(ws.tree.windows().into_iter().chain(ws.floats.clone()).filter(|w| *w != keep).map(Effect::Close));
+            }
+            Command::Mode(m) => {
+                if !self.cfg.modes.iter().any(|x| x.0 == *m) {
+                    return Err(format!("there is no mode '{m}'"));
+                }
+                if self.mode != *m {
+                    self.mode.clone_from(m);
+                    fx.push(Effect::ModeChanged);
+                }
+            }
+            Command::Reload => fx.push(Effect::Reload),
+            Command::Exec(s) => fx.push(Effect::Exec(s.clone())),
+            Command::MoveMouse { window, lazy } => fx.push(Effect::Mouse { window: *window, lazy: *lazy }),
+            Command::Enable(on) => {
+                self.enabled = on.unwrap_or(!self.enabled);
+                fx.push(Effect::EnabledChanged);
+            }
+            Command::Quit => fx.push(Effect::Quit),
+        }
+        Ok(fx)
+    }
+
+    /// `layout a b c`: the first one that is not already in effect.
+    fn layout(&mut self, focused: Option<Wid>, words: &[Word]) -> Result<(), String> {
+        let here = self.focus_ws.clone();
+        let kind = focused.map(|w| self.wins[&w].kind);
+        let (layout, axis) = self.ws_mut(&here).tree.layout_at(focused);
+        let holds = |w: &Word| match w {
+            Word::Floating => kind == Some(Kind::Float),
+            Word::Tiling => kind != Some(Kind::Float),
+            Word::Set(l, a) => kind != Some(Kind::Float) && l.is_none_or(|l| l == layout) && a.is_none_or(|a| a == axis),
+        };
+        let pick = *words.iter().find(|w| !holds(w)).unwrap_or(&words[0]);
+        if holds(&pick) {
+            return Ok(());
+        }
+        match pick {
+            Word::Floating | Word::Tiling => {
+                let wid = focused.ok_or("no window is focused")?;
+                self.set_kind(wid, if pick == Word::Floating { Kind::Float } else { Kind::Tile });
+            }
+            Word::Set(l, a) => {
+                if kind == Some(Kind::Float) {
+                    return Err("the focused window is floating".into());
+                }
+                self.ws_mut(&here).tree.set_layout(focused, l, a);
+            }
+        }
+        Ok(())
+    }
+
+    pub fn set_kind(&mut self, wid: Wid, kind: Kind) {
+        let Some(w) = self.wins.get(&wid).filter(|w| w.kind != kind) else { return };
+        let name = w.ws.clone();
+        let area = self.cfg.area(self.mon(self.ws(&name).map_or(0, |w| w.mon)));
+        let how = self.cfg.insert;
+        let w = self.wins.get_mut(&wid).expect("known");
+        w.kind = kind;
+        w.full = false;
+        // Its own size from before it was tiled, unless that would still fill the screen.
+        if kind == Kind::Float && w.float.w * w.float.h > area.w * area.h * 0.7 {
+            w.float = area.scale(0.6);
+        }
+        w.float = w.float.clamp_into(&area);
+        let ws = self.ws_mut(&name);
+        if kind == Kind::Float {
+            ws.tree.remove(wid);
+            ws.floats.push(wid);
+        } else {
+            ws.floats.retain(|f| *f != wid);
+            ws.tree.insert(wid, how);
+            ws.tree.touch(wid);
+        }
+        self.refresh_presence(wid);
+    }
+
+    // --- Mouse ------------------------------------------------------------------------------
+
+    pub fn dragged_edges(&mut self, wid: Wid, now: Rect) {
+        if let Some(ws) = self.wins.get(&wid).map(|w| w.ws.clone()) {
+            self.ws_mut(&ws).tree.drag_edges(wid, now);
+        }
+    }
+
+    /// A floating window was moved or resized by hand; it may have changed monitors.
+    pub fn floated(&mut self, wid: Wid, now: Rect) {
+        let mon = self.monitor_at(now.center());
+        let to = self.active_on(mon).to_string();
+        if let Some(w) = self.wins.get(&wid) {
+            if w.ws != to && self.visible(&w.ws) {
+                self.send_to_ws(wid, &to, self.focused() == Some(wid));
+            }
+            self.wins.entry(wid).and_modify(|w| w.float = now);
+        }
+    }
+
+    /// A tiled window was dropped at `p`: trade places with what is there.
+    pub fn dropped(&mut self, wid: Wid, p: Point) {
+        let mon = self.monitor_at(p);
+        let to = self.active_on(mon).to_string();
+        let Some(from) = self.wins.get(&wid).map(|w| w.ws.clone()) else { return };
+        if to != from {
+            return self.send_to_ws(wid, &to, true);
+        }
+        let tree = &mut self.ws_mut(&to).tree;
+        let hit = tree.present_windows().into_iter().find(|w| *w != wid && tree.rect(*w).is_some_and(|r| r.contains(p)));
+        if let Some(other) = hit {
+            tree.swap(wid, other);
+            tree.touch(wid);
+        }
+    }
+
+    // --- Where everything goes --------------------------------------------------------------
+
+    pub fn place(&mut self) -> Placement {
+        let mut out = Placement::default();
+        let mons = self.mons.clone();
+        for m in &mons {
+            let name = self.active_on(m.id).to_string();
+            let area = self.cfg.area(m);
+            let sp = Spacing { inner_h: self.cfg.inner.0.on(m), inner_v: self.cfg.inner.1.on(m), accordion: self.cfg.accordion };
+            let recent = self.recent_in(&name);
+            let mins = std::mem::take(&mut self.mins);
+            let mut tiles = self.ws_mut(&name).tree.arrange(area, &sp, &mins);
+            self.mins = mins;
+            // The focused tile is on top, which matters in accordions and full screen.
+            tiles.sort_by_key(|t| Some(t.0) == recent);
+            for (wid, rect) in tiles {
+                let rect = if self.wins.get(&wid).is_some_and(|w| w.full) { area } else { rect };
+                out.shown.push(Shown { wid, rect, mon: m.id, float: false });
+            }
+            for wid in self.ws(&name).expect("active").floats.clone() {
+                if self.on_desk(wid) {
+                    let w = &self.wins[&wid];
+                    out.shown.push(Shown { wid, rect: if w.full { area } else { w.float }, mon: m.id, float: true });
+                }
+            }
+        }
+        for ws in self.wss.iter().filter(|w| !self.visible(&w.name)) {
+            for wid in ws.tree.windows().into_iter().chain(ws.floats.iter().copied()) {
+                if self.on_desk(wid) {
+                    let size = ws.tree.rect(wid).filter(|r| r.w > 1.0).unwrap_or(self.wins[&wid].float);
+                    out.parked.push((wid, self.parking(size, ws.mon)));
+                }
+            }
+        }
+        out.parked.sort_by_key(|p| p.0);
+        out
+    }
+
+    /// A workspace's place among all of them.
+    pub fn order(&self, name: &str) -> usize {
+        self.wss.iter().position(|w| w.name == name).unwrap_or(0)
+    }
+
+    /// macOS will not move a window fully off screen, so hidden windows sit in a bottom corner
+    /// with one point showing: whichever corner shows least on any monitor.
+    pub fn parking(&self, size: Rect, mon: u32) -> Rect {
+        let spots = self.mons.iter().flat_map(|m| {
+            let f = m.frame;
+            [(f.right() - 1.0, f.bottom() - 1.0), (f.x - size.w + 1.0, f.bottom() - 1.0)].map(|(x, y)| (m.id != mon, Rect::new(x, y, size.w, size.h)))
+        });
+        let seen = |r: &Rect| self.mons.iter().map(|m| m.frame.overlap(r)).sum::<f64>();
+        spots.min_by(|a, b| seen(&a.1).total_cmp(&seen(&b.1)).then(a.0.cmp(&b.0))).expect("at least one monitor").1
+    }
+
+    // --- Keeping the layout across restarts -------------------------------------------------
+
+    pub fn save(&self) -> String {
+        let mut s = String::new();
+        for w in self.wss.iter().filter(|w| self.occupied(w) || w.home.is_some()) {
+            let floats: Vec<String> = w.floats.iter().map(u32::to_string).collect();
+            s.push_str(&format!("ws\t{}\t{}\t{}\t{}\n", w.name, w.home.as_deref().unwrap_or(""), w.tree.save(), floats.join(" ")));
+        }
+        for m in &self.mons {
+            s.push_str(&format!("on\t{}\t{}\n", m.key, self.active_on(m.id)));
+        }
+        s.push_str(&format!("focus\t{}\n", self.focus_ws));
+        s
+    }
+
+    pub fn restore(&mut self, text: &str) {
+        for line in text.lines() {
+            match line.split('\t').collect::<Vec<_>>()[..] {
+                ["ws", name, home, tree, floats] => {
+                    let ws = self.ws_mut(name);
+                    ws.home = Some(home.to_string()).filter(|h| !h.is_empty());
+                    ws.floats = floats.split(' ').filter_map(|f| f.parse().ok()).collect();
+                    if let Some(t) = Tree::load(tree) {
+                        ws.tree = t;
+                        for w in ws.tree.windows() {
+                            ws.tree.set_absent(w, true);
+                        }
+                    }
+                }
+                ["on", key, name] => {
+                    if let Some(id) = self.mons.iter().find(|m| m.key == key).map(|m| m.id) {
+                        self.ws_mut(name).mon = id;
+                        self.active.insert(id, name.into());
+                    }
+                }
+                ["focus", name] if self.visible(name) => self.focus_ws = name.into(),
+                _ => {}
+            }
+        }
+        self.set_monitors(self.mons.clone());
+        self.prev_ws.clone_from(&self.focus_ws);
+    }
+
+    /// Drop saved windows that never showed up.
+    pub fn forget_missing(&mut self) {
+        for i in 0..self.wss.len() {
+            let known = |w: &Wid| self.wins.contains_key(w);
+            let missing: Vec<Wid> = self.wss[i].tree.windows().into_iter().filter(|w| !known(w)).collect();
+            let floats: Vec<Wid> = self.wss[i].floats.iter().copied().filter(known).collect();
+            self.wss[i].floats = floats;
+            for w in missing {
+                self.wss[i].tree.remove(w);
+            }
+        }
+        self.tidy();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{command, config};
+
+    fn mon(id: u32, name: &str, frame: Rect) -> Monitor {
+        Monitor { id, key: name.into(), name: name.into(), builtin: name.contains("Built"), main: id == 1, frame, visible: frame }
+    }
+    fn big() -> Monitor {
+        mon(1, "DELL U2723QE", Rect::new(0.0, 0.0, 2560.0, 1440.0))
+    }
+    fn laptop() -> Monitor {
+        mon(2, "Built-in Retina Display", Rect::new(2560.0, 323.0, 1728.0, 1117.0))
+    }
+    /// Two displays, workspace 9 pinned to the laptop, as in the user's setup.
+    fn world() -> World {
+        let c = config::parse("persistent-workspaces = ['1','2','3','4','5','6','7','8','9']\n[workspace-to-monitor-force-assignment]\n9 = 'built-in'").unwrap();
+        World::new(c, vec![big(), laptop()])
+    }
+    fn rep(id: Wid, kind: Kind) -> Report {
+        Report { id, kind, title: String::new(), frame: Rect::new(100.0 + f64::from(id), 100.0, 500.0, 400.0), minimized: false, native_full: false }
+    }
+    fn open(w: &mut World, pid: i32, ids: &[Wid]) {
+        let mut all: Vec<Report> = w.wins.iter().filter(|x| x.1.pid == pid).map(|x| rep(*x.0, x.1.kind)).collect();
+        for &id in ids {
+            all.push(rep(id, Kind::Tile));
+            w.sync_app(pid, &all, Instant::now());
+            w.focus_window(id);
+        }
+    }
+    fn run(w: &mut World, c: &str) -> Vec<Effect> {
+        w.run(&command::parse(c).unwrap()).unwrap()
+    }
+    fn at(w: &mut World, id: Wid) -> Option<Shown> {
+        w.place().shown.into_iter().find(|s| s.wid == id)
+    }
+
+    #[test]
+    fn each_monitor_shows_a_workspace_with_a_key() {
+        let w = world();
+        assert_eq!((w.active_on(1), w.active_on(2)), ("1", "9"));
+    }
+
+    #[test]
+    fn switching_workspaces_parks_and_restores() {
+        let mut w = world();
+        open(&mut w, 10, &[1, 2]);
+        run(&mut w, "workspace 3");
+        let p = w.place();
+        assert_eq!((p.shown.len(), p.parked.len()), (0, 2));
+        for (_, r) in &p.parked {
+            let seen: f64 = w.mons.iter().map(|m| m.frame.overlap(r)).sum();
+            assert!(seen <= 1.0, "a parked window shows {seen} points");
+        }
+        run(&mut w, "workspace-back-and-forth");
+        assert_eq!(w.place().shown.len(), 2);
+        assert_eq!(w.focused(), Some(2));
+    }
+
+    #[test]
+    fn stale_focus_reports_do_not_move_the_focus_back() {
+        let mut w = world();
+        open(&mut w, 10, &[1, 2, 3]);
+        let t = Instant::now();
+        w.asked_focus(2, t);
+        w.focus_window(2);
+        w.asked_focus(1, t);
+        w.focus_window(1);
+        assert_eq!(w.native_focus(2, true, t), Verdict::Ignore, "the answer to the first request");
+        assert_eq!(w.focused(), Some(1));
+        assert_eq!(w.native_focus(2, true, t + Duration::from_secs(1)), Verdict::Accepted, "a real click later");
+    }
+
+    #[test]
+    fn closing_a_window_does_not_teleport_to_another_workspace() {
+        let mut w = world();
+        open(&mut w, 10, &[1]);
+        run(&mut w, "workspace 2");
+        open(&mut w, 10, &[2]);
+        let t = Instant::now();
+        // macOS focuses the app's window on workspace 1 before we even hear of the closing.
+        assert_eq!(w.native_focus(1, false, t), Verdict::Reject);
+        w.sync_app(10, &[rep(1, Kind::Tile)], t);
+        assert_eq!(w.native_focus(1, true, t), Verdict::Reject, "nor just after");
+        assert_eq!(w.focused_ws(), "2");
+        // Cmd-tab to it later on does switch.
+        assert_eq!(w.native_focus(1, true, t + Duration::from_secs(1)), Verdict::Accepted);
+        assert_eq!(w.focused_ws(), "1");
+    }
+
+    #[test]
+    fn a_native_tab_takes_the_place_of_the_one_it_hides() {
+        let mut w = world();
+        open(&mut w, 10, &[1, 2, 3]);
+        let spot = at(&mut w, 2).unwrap().rect;
+        let tab = Report { frame: spot, ..rep(7, Kind::Tile) };
+        let fresh = w.sync_app(10, &[rep(1, Kind::Tile), tab, rep(3, Kind::Tile)], Instant::now());
+        assert!(fresh.is_empty());
+        assert_eq!(at(&mut w, 7).unwrap().rect, spot);
+        assert_eq!(w.place().shown.len(), 3);
+    }
+
+    #[test]
+    fn unplugging_a_monitor_and_plugging_it_back_changes_nothing() {
+        let mut w = world();
+        open(&mut w, 10, &[1]);
+        run(&mut w, "workspace 9");
+        open(&mut w, 11, &[5]);
+        run(&mut w, "workspace 4");
+        open(&mut w, 12, &[6]);
+        run(&mut w, "move-workspace-to-monitor next");
+        assert_eq!(w.active_on(2), "4");
+        let before = w.place();
+        w.set_monitors(vec![big()]);
+        assert_eq!(w.mons.len(), 1);
+        assert!(w.wss.iter().all(|x| x.mon == 1), "nothing left on the missing screen");
+        w.set_monitors(vec![]); // asleep
+        w.set_monitors(vec![big(), laptop()]);
+        assert_eq!(w.ws("4").unwrap().mon, 2);
+        assert_eq!(w.ws("9").unwrap().mon, 2);
+        run(&mut w, "workspace 4");
+        assert_eq!(w.place(), before);
+        assert!(w.wss.iter().all(|x| x.name.parse::<u32>().unwrap() <= 9), "no invented workspaces");
+    }
+
+    #[test]
+    fn hidden_and_minimized_windows_keep_their_place() {
+        let mut w = world();
+        open(&mut w, 10, &[1]);
+        open(&mut w, 11, &[2]);
+        open(&mut w, 12, &[3]);
+        w.apps.insert(11, App::default());
+        let before = w.place();
+        w.app_hidden(11, true, Instant::now());
+        assert_eq!(w.place().shown.len(), 2);
+        w.app_hidden(11, false, Instant::now());
+        assert_eq!(w.place(), before);
+        w.sync_app(11, &[Report { minimized: true, ..rep(2, Kind::Tile) }], Instant::now());
+        assert_eq!(w.place().shown.len(), 2);
+    }
+
+    #[test]
+    fn floating_toggle_and_directional_focus_between_layers() {
+        let mut w = world();
+        open(&mut w, 10, &[1, 2]);
+        run(&mut w, "layout floating tiling");
+        assert_eq!(w.wins[&2].kind, Kind::Float);
+        assert_eq!(at(&mut w, 1).unwrap().rect.w, 2548.0);
+        w.floated(2, Rect::new(10.0, 10.0, 300.0, 300.0));
+        run(&mut w, "focus right");
+        assert_eq!(w.focused(), Some(1));
+        run(&mut w, "focus left");
+        assert_eq!(w.focused(), Some(2));
+        run(&mut w, "layout floating tiling");
+        assert_eq!(w.wins[&2].kind, Kind::Tile);
+    }
+
+    #[test]
+    fn full_screen_ends_when_focus_moves_on() {
+        let mut w = world();
+        open(&mut w, 10, &[1, 2]);
+        run(&mut w, "fullscreen");
+        assert_eq!(at(&mut w, 2).unwrap().rect.w, 2548.0);
+        run(&mut w, "focus left");
+        assert!(at(&mut w, 2).unwrap().rect.w < 1300.0);
+    }
+
+    #[test]
+    fn sending_a_window_away_leaves_focus_unless_told_to_follow() {
+        let mut w = world();
+        open(&mut w, 10, &[1, 2]);
+        run(&mut w, "move-node-to-workspace 5");
+        assert_eq!((w.focused_ws(), w.focused()), ("1", Some(1)));
+        run(&mut w, "move-node-to-monitor --focus-follows-window right");
+        assert_eq!((w.focused_ws(), w.focused()), ("9", Some(1)));
+    }
+
+    #[test]
+    fn a_screen_shows_the_letter_pinned_to_it() {
+        let c = "persistent-workspaces = ['1','2','9','A','M','P','Q','R','0']\n[workspace-to-monitor-force-assignment]\nP = 'built-in'\n0 = 'built-in'";
+        let mut w = World::new(config::parse(c).unwrap(), vec![big(), laptop()]);
+        assert_eq!((w.active_on(1), w.active_on(2)), ("1", "P"));
+        run(&mut w, "workspace Q");
+        assert_eq!((w.active_on(1), w.active_on(2), w.focused_ws()), ("Q", "P", "Q"));
+        // Its key goes there from the other screen, and the screens keep what they show.
+        run(&mut w, "workspace P");
+        assert_eq!((w.active_on(1), w.active_on(2), w.focused_ws()), ("Q", "P", "P"));
+        run(&mut w, "workspace Q");
+        // Lid closed, then open again.
+        w.set_monitors(vec![big()]);
+        assert_eq!(w.active_on(1), "Q");
+        w.set_monitors(vec![big(), laptop()]);
+        assert_eq!((w.active_on(1), w.active_on(2)), ("Q", "P"));
+    }
+
+    #[test]
+    fn dropping_swaps_or_changes_monitor() {
+        let mut w = world();
+        open(&mut w, 10, &[1, 2]);
+        w.place();
+        w.dropped(2, Point { x: 100.0, y: 100.0 });
+        assert_eq!(w.ws("1").unwrap().tree.windows(), [2, 1]);
+        w.dropped(2, Point { x: 3000.0, y: 800.0 });
+        assert_eq!(w.wins[&2].ws, "9");
+    }
+
+    #[test]
+    fn a_restart_restores_every_workspace() {
+        let mut w = world();
+        open(&mut w, 10, &[1, 2, 3]);
+        run(&mut w, "join-with left");
+        run(&mut w, "workspace 5");
+        open(&mut w, 11, &[4]);
+        let before = w.place();
+        let mut n = world();
+        n.restore(&w.save());
+        let list = [1, 2, 3, 99].map(|i| rep(i, Kind::Tile));
+        n.sync_app(11, &[rep(4, Kind::Tile)], Instant::now());
+        n.sync_app(10, &list[..3], Instant::now());
+        n.forget_missing();
+        assert_eq!(n.focused_ws(), "5");
+        run(&mut w, "workspace 1");
+        run(&mut n, "workspace 1");
+        assert_ne!(w.place(), before);
+        let strip = |p: Placement| p.shown.iter().map(|s| (s.wid, s.rect)).collect::<std::collections::BTreeMap<_, _>>().into_iter().map(|(w, r)| (w, r.w, r.h)).collect::<Vec<_>>();
+        assert_eq!(strip(n.place()), strip(w.place()));
+    }
+
+    #[test]
+    fn a_pinned_workspace_stays_put() {
+        let mut w = world();
+        run(&mut w, "workspace 9");
+        assert!(w.run(&command::parse("move-workspace-to-monitor --wrap-around next").unwrap()).is_err());
+    }
+}

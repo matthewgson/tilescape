@@ -1,0 +1,98 @@
+# Tilescape settings. Copy to ~/.config/tilescape/tilescape.toml, then `tilescape reload-config` (or alt-shift-; esc).
+# Everything outside [animations], [border] and [tilescape] is AeroSpace's config format.
+
+after-startup-command = []
+exec-on-workspace-change = []
+on-mode-changed = []
+on-focused-monitor-changed = ['move-mouse monitor-lazy-center']
+accordion-padding = 30
+default-root-container-layout = 'tiles'       # tiles | accordion
+default-root-container-orientation = 'auto'   # horizontal | vertical | auto (by monitor shape)
+persistent-workspaces = ["1", "2", "3", "4", "5", "6", "7", "8", "9"]
+
+[tilescape]
+# Where a new window goes: 'even' = beside the focused one, equal shares (AeroSpace);
+# 'dwindle' = split the focused one along its longer side (Hyprland).
+insert = 'even'
+
+[animations]
+# auto     = snapshot if Screen Recording is allowed, otherwise live
+# snapshot = pictures of the windows move on the GPU; each app resizes once
+# live     = the real windows are resized step by step
+# off      = everything jumps
+style = 'auto'
+#
+# A curve is a spring or a Bezier curve; the names are Hyprland's.
+# Springs keep their speed when a movement changes direction midway, and take as long as they need:
+#   'spring' (quick), 'easy' (Hyprland's default, softer) or { stiffness = 600, damping = 39 }.
+#   More stiffness is faster, less damping bounces more.
+# Bezier curves take `ms` milliseconds: easeOutQuint, easeInOutCubic, almostLinear, quick, linear,
+#   easeOutExpo, overshot, or [x1, y1, x2, y2].
+windows = { curve = 'spring' }                               # moving and resizing
+open = { curve = 'spring', style = 'popin 87%' }             # popin N% | slide [left|right|top|bottom] | gnomed
+close = { ms = 150, curve = 'linear', style = 'popin 87%' }  # the same styles
+fade = { ms = 170, curve = 'almostLinear' }                  # opacity of windows that open or close
+workspaces = { curve = 'spring', style = 'slide' }           # slide | slidevert | fade | slidefade N% | slidefadevert N%
+border = { ms = 250, curve = 'easeOutQuint' }                # colors, when the focus moves
+# The gradient turns once around the window that gets the focus. 'loop' never stops and costs some
+# CPU all the time; give it several seconds per turn. 'off' keeps it still.
+borderangle = { ms = 700, curve = 'easeOutQuint', style = 'once' }
+
+[border]
+width = 2             # 0 turns borders off
+active = ['#33ccffee', '#00ff99ee']   # one color, or two for a diagonal gradient
+inactive = '#595959aa'                # '' for none
+dim = 0               # darken windows without the focus: 0 (off) to 1; try 0.15
+
+[gaps]
+inner.horizontal = 6
+inner.vertical = 6
+outer.left = 6
+outer.bottom = 6
+outer.top = 6
+outer.right = 6
+
+[mode.main.binding]
+alt-slash = 'layout tiles horizontal vertical'
+alt-comma = 'layout accordion horizontal vertical'
+alt-h = 'focus left'
+alt-j = 'focus down'
+alt-k = 'focus up'
+alt-l = 'focus right'
+alt-shift-h = 'move left'
+alt-shift-j = 'move down'
+alt-shift-k = 'move up'
+alt-shift-l = 'move right'
+alt-minus = 'resize smart -50'
+alt-equal = 'resize smart +50'
+alt-1 = 'workspace 1'
+alt-2 = 'workspace 2'
+alt-3 = 'workspace 3'
+alt-4 = 'workspace 4'
+alt-5 = 'workspace 5'
+alt-6 = 'workspace 6'
+alt-7 = 'workspace 7'
+alt-8 = 'workspace 8'
+alt-9 = 'workspace 9'
+alt-shift-1 = 'move-node-to-workspace 1'
+alt-shift-2 = 'move-node-to-workspace 2'
+alt-shift-3 = 'move-node-to-workspace 3'
+alt-shift-4 = 'move-node-to-workspace 4'
+alt-shift-5 = 'move-node-to-workspace 5'
+alt-shift-6 = 'move-node-to-workspace 6'
+alt-shift-7 = 'move-node-to-workspace 7'
+alt-shift-8 = 'move-node-to-workspace 8'
+alt-shift-9 = 'move-node-to-workspace 9'
+alt-tab = 'workspace-back-and-forth'
+alt-shift-tab = 'move-workspace-to-monitor --wrap-around next'
+alt-shift-semicolon = 'mode service'
+
+[mode.service.binding]
+esc = ['reload-config', 'mode main']
+r = ['flatten-workspace-tree', 'mode main']
+f = ['layout floating tiling', 'mode main']
+backspace = ['close-all-windows-but-current', 'mode main']
+alt-shift-h = ['join-with left', 'mode main']
+alt-shift-j = ['join-with down', 'mode main']
+alt-shift-k = ['join-with up', 'mode main']
+alt-shift-l = ['join-with right', 'mode main']

@@ -1,0 +1,18 @@
+[package]
+name = "tilescape"
+version = "0.1.0"
+edition = "2024"
+description = "Tilescape: a fast, animated tiling window manager for macOS"
+license = "MIT"
+repository = "https://github.com/matthewgson/tilescape"
+publish = false
+
+# No dependencies, on purpose. System frameworks are declared by hand in src/ffi.rs.
+[dependencies]
+
+[profile.release]
+opt-level = 3
+lto = "fat"
+codegen-units = 1
+panic = "abort"
+strip = "symbols"

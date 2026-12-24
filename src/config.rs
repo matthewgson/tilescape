@@ -1,0 +1,482 @@
+//! Settings: AeroSpace's config format plus `[tilescape]`, `[animations]` and `[border]`.
+
+use crate::command::{self, Command};
+use crate::geom::{Axis, Dir, Rect};
+use crate::motion::{Curve, Entry, Motion, Switch, Turn};
+use crate::toml::{self, Table, Value};
+use crate::tree::{Insert, Layout};
+use crate::world::Monitor;
+use std::path::PathBuf;
+
+pub const DEFAULT: &str = include_str!("../config/tilescape.toml");
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Binding {
+    pub mods: u32,
+    pub key: u32,
+    pub text: String,
+    pub run: Vec<Command>,
+}
+
+/// A number that may differ per monitor: the first matching pattern wins.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct PerMonitor {
+    rules: Vec<(String, f64)>,
+    default: f64,
+}
+
+impl PerMonitor {
+    pub fn on(&self, m: &Monitor) -> f64 {
+        self.rules.iter().find(|(p, _)| m.matches(p)).map_or(self.default, |r| r.1)
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Style {
+    Auto,
+    Snapshot,
+    Live,
+    Off,
+}
+
+/// Red, green, blue, alpha from 0 to 1.
+pub type Color = [f64; 4];
+
+#[derive(Clone, Debug)]
+pub struct Rule {
+    pub app_id: Option<String>,
+    pub app_name: Option<String>,
+    pub title: Option<String>,
+    pub run: Vec<Command>,
+}
+
+#[derive(Clone, Debug)]
+pub struct Config {
+    pub after_startup: Vec<Command>,
+    pub on_workspace_change: Vec<String>,
+    pub on_mode_changed: Vec<Command>,
+    pub on_focus_changed: Vec<Command>,
+    pub on_monitor_changed: Vec<Command>,
+    pub persistent: Vec<String>,
+    pub assign: Vec<(String, Vec<String>)>,
+    pub accordion: f64,
+    pub root_layout: Layout,
+    /// `None` = by monitor shape.
+    pub root_axis: Option<Axis>,
+    pub inner: (PerMonitor, PerMonitor),
+    /// Left, top, right, bottom.
+    pub outer: [PerMonitor; 4],
+    pub modes: Vec<(String, Vec<Binding>)>,
+    pub rules: Vec<Rule>,
+    pub insert: Insert,
+    pub style: Style,
+    pub windows: Motion,
+    pub open: (Motion, Entry),
+    pub close: (Motion, Entry),
+    /// Opacity of windows that open or close.
+    pub fade: Motion,
+    pub workspaces: (Motion, Switch),
+    pub border_fade: Motion,
+    pub angle: (Motion, Turn),
+    pub border: f64,
+    pub active: [Color; 2],
+    pub inactive: Option<Color>,
+    /// How dark windows without the focus get, from 0 to 1.
+    pub dim: f64,
+    /// Settings that were not understood.
+    pub warnings: Vec<String>,
+}
+
+impl Config {
+    /// The part of a monitor where windows go.
+    pub fn area(&self, m: &Monitor) -> Rect {
+        let [l, t, r, b] = [0, 1, 2, 3].map(|i| self.outer[i].on(m));
+        let v = m.visible;
+        Rect::new(v.x + l, v.y + t, (v.w - l - r).max(1.0), (v.h - t - b).max(1.0))
+    }
+    pub fn bindings(&self, mode: &str) -> &[Binding] {
+        self.modes.iter().find(|m| m.0 == mode).map_or(&[], |m| &m.1)
+    }
+}
+
+/// The settings file: `$TILESCAPE_CONFIG`, else Tilescape's own, else AeroSpace's.
+pub fn path() -> Option<PathBuf> {
+    if let Some(p) = std::env::var_os("TILESCAPE_CONFIG") {
+        return Some(p.into());
+    }
+    let home = PathBuf::from(std::env::var_os("HOME")?);
+    let all = [".config/tilescape/tilescape.toml", ".aerospace.toml", ".config/aerospace/aerospace.toml"];
+    all.iter().map(|p| home.join(p)).find(|p| p.is_file())
+}
+
+pub fn load() -> Result<Config, String> {
+    let Some(p) = path() else { return parse(DEFAULT) };
+    let text = std::fs::read_to_string(&p).map_err(|e| format!("{}: {e}", p.display()))?;
+    parse(&text).map_err(|e| format!("{}: {e}", p.display()))
+}
+
+pub fn parse(text: &str) -> Result<Config, String> {
+    let user = toml::parse(text)?;
+    let base = toml::parse(DEFAULT).expect("the built-in config is valid");
+    let mut r = Reader { user: &user, base: &base, warnings: vec![] };
+    r.read()
+}
+
+struct Reader<'a> {
+    user: &'a Table,
+    base: &'a Table,
+    warnings: Vec<String>,
+}
+
+fn dig<'a>(t: &'a Table, path: &[&str]) -> Option<&'a Value> {
+    let (last, parents) = path.split_last()?;
+    parents.iter().try_fold(t, |t, k| t.get(k)?.table())?.get(last)
+}
+
+impl<'a> Reader<'a> {
+    /// The user's value if it reads well, otherwise the default's (with a warning if it was set).
+    fn get<T>(&mut self, path: &[&str], read: impl Fn(&Value) -> Option<T>) -> Option<T> {
+        if let Some(v) = dig(self.user, path) {
+            if let Some(x) = read(v) {
+                return Some(x);
+            }
+            self.warnings.push(format!("{}: value not understood", path.join(".")));
+        }
+        dig(self.base, path).and_then(read)
+    }
+
+    fn commands(&mut self, what: &str, v: Option<&Value>) -> Vec<Command> {
+        let list: Vec<&str> = match v {
+            Some(Value::Str(s)) => vec![s],
+            Some(Value::Arr(a)) => a.iter().filter_map(Value::str).collect(),
+            _ => vec![],
+        };
+        let mut out = vec![];
+        for s in list {
+            match command::parse(s) {
+                Ok(c) => out.push(c),
+                Err(e) => self.warnings.push(format!("{what}: {e}")),
+            }
+        }
+        out
+    }
+
+    fn hook(&mut self, key: &str) -> Vec<Command> {
+        let v = self.user.get(key).or(self.base.get(key));
+        self.commands(key, v)
+    }
+
+    fn motion(&mut self, key: &str) -> Motion {
+        let ms = self.get(&["animations", key, "ms"], |v| v.num().filter(|n| *n >= 0.0)).unwrap_or(200.0);
+        match self.get(&["animations", key, "curve"], curve).expect("default") {
+            Curve::Spring { stiffness, damping } => {
+                if dig(self.user, &["animations", key, "ms"]).is_some() {
+                    self.warnings.push(format!("animations.{key}.ms: a spring has no fixed length; change its stiffness"));
+                }
+                Motion::spring(stiffness, damping)
+            }
+            curve => Motion { secs: ms / 1000.0, curve },
+        }
+    }
+
+    fn styled<T>(&mut self, key: &str, read: impl Fn(&str) -> Option<T>) -> (Motion, T) {
+        (self.motion(key), self.get(&["animations", key, "style"], |v| read(v.str()?)).expect("default"))
+    }
+
+    fn read(&mut self) -> Result<Config, String> {
+        let names = |v: &Value| Some(v.arr()?.iter().filter_map(|s| s.str().map(String::from)).collect::<Vec<_>>());
+        let gap = |r: &mut Self, side: [&str; 2]| r.get(&["gaps", side[0], side[1]], per_monitor).unwrap_or_default();
+        let mut modes = vec![];
+        let table = |t: &'a Table| t.get("mode").and_then(Value::table);
+        for (mode, v) in &table(self.user).or(table(self.base)).expect("the built-in config has modes").0 {
+            let mut list: Vec<Binding> = vec![];
+            for (keys, run) in dig(v.table().unwrap_or(&Table::default()), &["binding"]).and_then(Value::table).map_or(&[][..], |t| &t.0) {
+                let run = self.commands(keys, Some(run));
+                match hotkey(keys) {
+                    Ok((mods, key)) => list.push(Binding { mods, key, text: keys.clone(), run }),
+                    Err(e) => self.warnings.push(format!("{keys}: {e}")),
+                }
+            }
+            modes.push((mode.clone(), list));
+        }
+        if !modes.iter().any(|m| m.0 == "main") {
+            return Err("there is no [mode.main.binding]".into());
+        }
+
+        let mut rules = vec![];
+        for v in self.user.get("on-window-detected").and_then(Value::arr).unwrap_or(&[]) {
+            let Some(t) = v.table() else { continue };
+            let cond = |k: &str| dig(t, &["if", k]).and_then(Value::str).map(String::from);
+            rules.push(Rule {
+                app_id: cond("app-id"),
+                app_name: cond("app-name-regex-substring"),
+                title: cond("window-title-regex-substring"),
+                run: self.commands("on-window-detected", t.get("run")),
+            });
+        }
+
+        let assign = self.user.get("workspace-to-monitor-force-assignment").and_then(Value::table).map_or(vec![], |t| {
+            let pats = |v: &Value| match v {
+                Value::Arr(a) => a.iter().filter_map(pattern).collect(),
+                v => pattern(v).into_iter().collect(),
+            };
+            t.0.iter().map(|(ws, v)| (ws.clone(), pats(v))).collect()
+        });
+
+        let active = self
+            .get(&["border", "active"], |v| match v {
+                Value::Arr(a) => match a.iter().map(|c| c.str().and_then(color)).collect::<Option<Vec<_>>>()?[..] {
+                    [a] => Some([a, a]),
+                    [a, b] => Some([a, b]),
+                    _ => None,
+                },
+                v => v.str().and_then(color).map(|c| [c, c]),
+            })
+            .expect("default");
+        let style = |v: &Value| {
+            Some(match v.str()? {
+                "auto" => Style::Auto,
+                "snapshot" => Style::Snapshot,
+                "live" => Style::Live,
+                "off" => Style::Off,
+                _ => return None,
+            })
+        };
+        Ok(Config {
+            after_startup: self.hook("after-startup-command"),
+            on_workspace_change: self.get(&["exec-on-workspace-change"], names).unwrap_or_default(),
+            on_mode_changed: self.hook("on-mode-changed"),
+            on_focus_changed: self.hook("on-focus-changed"),
+            on_monitor_changed: self.hook("on-focused-monitor-changed"),
+            persistent: self.get(&["persistent-workspaces"], names).unwrap_or_default(),
+            assign,
+            accordion: self.get(&["accordion-padding"], |v| v.num().filter(|n| *n >= 0.0)).unwrap_or(30.0),
+            root_layout: self
+                .get(&["default-root-container-layout"], |v| match v.str()? {
+                    "tiles" => Some(Layout::Tiles),
+                    "accordion" => Some(Layout::Accordion),
+                    _ => None,
+                })
+                .expect("default"),
+            root_axis: self
+                .get(&["default-root-container-orientation"], |v| match v.str()? {
+                    "horizontal" => Some(Some(Axis::H)),
+                    "vertical" => Some(Some(Axis::V)),
+                    "auto" => Some(None),
+                    _ => None,
+                })
+                .expect("default"),
+            inner: (gap(self, ["inner", "horizontal"]), gap(self, ["inner", "vertical"])),
+            outer: ["left", "top", "right", "bottom"].map(|s| gap(self, ["outer", s])),
+            modes,
+            rules,
+            insert: self
+                .get(&["tilescape", "insert"], |v| match v.str()? {
+                    "even" => Some(Insert::Even),
+                    "dwindle" => Some(Insert::Dwindle),
+                    _ => None,
+                })
+                .expect("default"),
+            style: self.get(&["animations", "style"], style).expect("default"),
+            windows: self.motion("windows"),
+            open: self.styled("open", entry),
+            close: self.styled("close", entry),
+            fade: self.motion("fade"),
+            workspaces: self.styled("workspaces", switch),
+            border_fade: self.motion("border"),
+            angle: self.styled("borderangle", |s| match s {
+                "off" => Some(Turn::Off),
+                "once" => Some(Turn::Once),
+                "loop" => Some(Turn::Loop),
+                _ => None,
+            }),
+            border: self.get(&["border", "width"], |v| v.num().filter(|n| (0.0..=20.0).contains(n))).expect("default"),
+            active,
+            inactive: self.get(&["border", "inactive"], |v| if v.str()?.is_empty() { Some(None) } else { color(v.str()?).map(Some) }).expect("default"),
+            dim: self.get(&["border", "dim"], |v| v.num().filter(|n| (0.0..=1.0).contains(n))).expect("default"),
+            warnings: std::mem::take(&mut self.warnings),
+        })
+    }
+}
+
+fn pattern(v: &Value) -> Option<String> {
+    v.str().map(String::from).or(v.num().map(|n| n.to_string()))
+}
+
+/// `6`, or `[{ monitor."name" = 2 }, 34]`.
+fn per_monitor(v: &Value) -> Option<PerMonitor> {
+    let Value::Arr(items) = v else { return v.num().map(|default| PerMonitor { rules: vec![], default }) };
+    let mut out = PerMonitor::default();
+    for i in items {
+        match i {
+            Value::Num(n) => out.default = *n,
+            v => {
+                for (name, n) in &v.table()?.get("monitor")?.table()?.0 {
+                    out.rules.push((name.clone(), n.num()?));
+                }
+            }
+        }
+    }
+    Some(out)
+}
+
+fn color(s: &str) -> Option<Color> {
+    let h = s.strip_prefix('#')?;
+    let v = u32::from_str_radix(h, 16).ok()?;
+    let v = match h.len() {
+        6 => v << 8 | 0xff,
+        8 => v,
+        _ => return None,
+    };
+    Some([24, 16, 8, 0].map(|s| f64::from(v >> s & 0xff) / 255.0))
+}
+
+fn curve(v: &Value) -> Option<Curve> {
+    if let Some(t) = v.table() {
+        let n = |k: &str, max: f64| t.get(k)?.num().filter(|n| (1.0..=max).contains(n));
+        return Some(Curve::Spring { stiffness: n("stiffness", 10_000.0)?, damping: n("damping", 1000.0)? });
+    }
+    if let Some(a) = v.arr() {
+        let n: Vec<f32> = a.iter().filter_map(|x| x.num().map(|n| n as f32)).collect();
+        // Core Animation needs the time coordinates inside 0..1; the others may overshoot.
+        return <[f32; 4]>::try_from(n).ok().filter(|c| (0.0..=1.0).contains(&c[0]) && (0.0..=1.0).contains(&c[2])).map(Curve::Bezier);
+    }
+    Some(Curve::Bezier(match v.str()? {
+        "spring" => return Some(Curve::Spring { stiffness: 600.0, damping: 39.0 }),
+        // Hyprland's names and values.
+        "easy" => return Some(Curve::Spring { stiffness: 238.1191, damping: 24.21279333 }),
+        "easeOutQuint" => [0.23, 1.0, 0.32, 1.0],
+        "easeInOutCubic" => [0.65, 0.05, 0.36, 1.0],
+        "almostLinear" => [0.5, 0.5, 0.75, 1.0],
+        "quick" => [0.15, 0.0, 0.1, 1.0],
+        "linear" => [0.0, 0.0, 1.0, 1.0],
+        "easeOutExpo" => [0.16, 1.0, 0.3, 1.0],
+        "overshot" => [0.05, 0.9, 0.1, 1.05],
+        _ => return None,
+    }))
+}
+
+/// `popin 87%` to `popin` and 0.87. Without a number, all of it.
+fn percent(s: &str) -> Option<(&str, f64)> {
+    let Some((name, n)) = s.split_once(' ') else { return Some((s, 1.0)) };
+    let n: f64 = n.trim().strip_suffix('%')?.parse().ok()?;
+    (1.0..=100.0).contains(&n).then_some((name, n / 100.0))
+}
+
+fn entry(s: &str) -> Option<Entry> {
+    Some(match s.split_once(' ') {
+        Some(("slide", side)) => Entry::Slide(Some(match side {
+            "top" => Dir::Up,
+            "bottom" => Dir::Down,
+            side => Dir::parse(side).filter(|d| d.axis() == Axis::H)?,
+        })),
+        None if s == "slide" => Entry::Slide(None),
+        None if s == "gnomed" => Entry::Gnome,
+        _ => match percent(s)? {
+            ("popin", k) => Entry::Pop(k),
+            _ => return None,
+        },
+    })
+}
+
+fn switch(s: &str) -> Option<Switch> {
+    let (name, travel) = percent(s)?;
+    let (vertical, fade, travel) = match name {
+        "slide" if travel == 1.0 => (false, false, 1.0),
+        "slidevert" if travel == 1.0 => (true, false, 1.0),
+        "slidefade" => (false, true, travel),
+        "slidefadevert" => (true, true, travel),
+        "fade" => (false, true, 0.0),
+        _ => return None,
+    };
+    Some(Switch { vertical, fade, travel })
+}
+
+/// `alt-shift-h` to Carbon modifier flags and a virtual key code.
+pub fn hotkey(text: &str) -> Result<(u32, u32), String> {
+    let mut parts: Vec<&str> = text.split('-').collect();
+    let key = parts.pop().unwrap_or_default();
+    let mut mods = 0;
+    for m in parts {
+        mods |= match m {
+            "cmd" => 0x100,
+            "shift" => 0x200,
+            "alt" => 0x800,
+            "ctrl" => 0x1000,
+            _ => return Err(format!("unknown modifier '{m}'")),
+        };
+    }
+    // US (qwerty) key positions, from Carbon's Events.h.
+    const KEYS: &[(&str, u32)] = &[
+        ("a", 0), ("s", 1), ("d", 2), ("f", 3), ("h", 4), ("g", 5), ("z", 6), ("x", 7), ("c", 8), ("v", 9),
+        ("sectionSign", 10), ("b", 11), ("q", 12), ("w", 13), ("e", 14), ("r", 15), ("y", 16), ("t", 17),
+        ("1", 18), ("2", 19), ("3", 20), ("4", 21), ("6", 22), ("5", 23), ("equal", 24), ("9", 25), ("7", 26),
+        ("minus", 27), ("8", 28), ("0", 29), ("rightSquareBracket", 30), ("o", 31), ("u", 32),
+        ("leftSquareBracket", 33), ("i", 34), ("p", 35), ("enter", 36), ("l", 37), ("j", 38), ("quote", 39),
+        ("k", 40), ("semicolon", 41), ("backslash", 42), ("comma", 43), ("slash", 44), ("n", 45), ("m", 46),
+        ("period", 47), ("tab", 48), ("space", 49), ("backtick", 50), ("backspace", 51), ("esc", 53),
+        ("keypadDecimalMark", 65), ("keypadMultiply", 67), ("keypadPlus", 69), ("keypadClear", 71),
+        ("keypadDivide", 75), ("keypadEnter", 76), ("keypadMinus", 78), ("keypadEqual", 81),
+        ("keypad0", 82), ("keypad1", 83), ("keypad2", 84), ("keypad3", 85), ("keypad4", 86), ("keypad5", 87),
+        ("keypad6", 88), ("keypad7", 89), ("keypad8", 91), ("keypad9", 92),
+        ("f1", 122), ("f2", 120), ("f3", 99), ("f4", 118), ("f5", 96), ("f6", 97), ("f7", 98), ("f8", 100),
+        ("f9", 101), ("f10", 109), ("f11", 103), ("f12", 111), ("f13", 105), ("f14", 107), ("f15", 113),
+        ("f16", 106), ("f17", 64), ("f18", 79), ("f19", 80), ("f20", 90), ("home", 115), ("pageUp", 116),
+        ("forwardDelete", 117), ("end", 119), ("pageDown", 121),
+        ("left", 123), ("right", 124), ("down", 125), ("up", 126),
+    ];
+    KEYS.iter().find(|k| k.0 == key).map(|k| (mods, k.1)).ok_or_else(|| format!("unknown key '{key}'"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_built_in_config_is_clean() {
+        let c = parse(DEFAULT).unwrap();
+        assert_eq!(c.warnings, Vec::<String>::new());
+        assert_eq!(c.bindings("main").len(), 33);
+        assert_eq!(c.style, Style::Auto);
+    }
+
+    #[test]
+    fn an_aerospace_config_keeps_its_keys_and_gains_the_defaults() {
+        let c = parse("[gaps]\nouter.top = [{ monitor.'Built-in' = 2 }, 34]\n[mode.main.binding]\nalt-shift-h = 'move left'\n'alt-é' = 'close'").unwrap();
+        assert_eq!(c.bindings("main").len(), 1);
+        assert_eq!((c.bindings("main")[0].mods, c.bindings("main")[0].key), (0xa00, 4));
+        assert_eq!(c.border, 2.0);
+        assert_eq!(c.outer[1], PerMonitor { rules: vec![("Built-in".into(), 2.0)], default: 34.0 });
+        assert!(parse("a = 1").unwrap().bindings("main").len() > 20);
+    }
+
+    #[test]
+    fn mistakes_become_warnings_not_failures() {
+        let c = parse("accordion-padding = 'x'\n[border]\nactive = 'red'\n[mode.main.binding]\nalt-foo = 'close'\nalt-a = 'clothes'").unwrap();
+        assert_eq!(c.accordion, 30.0);
+        assert_eq!(c.warnings.len(), 4, "{:?}", c.warnings);
+    }
+
+    #[test]
+    fn animations_take_hyprlands_names() {
+        let c = parse("[animations]\nwindows = { curve = 'easy' }\nopen = { curve = { stiffness = 100, damping = 9 }, style = 'slide left' }\nclose = { style = 'gnomed' }\nworkspaces = { ms = 194, curve = 'almostLinear', style = 'slidefade 20%' }\nborderangle = { ms = 4000, curve = 'linear', style = 'loop' }").unwrap();
+        assert_eq!(c.warnings, Vec::<String>::new());
+        assert_eq!(c.windows.curve, Curve::Spring { stiffness: 238.1191, damping: 24.21279333 });
+        assert_eq!((c.open.0.curve, c.open.1), (Curve::Spring { stiffness: 100.0, damping: 9.0 }, Entry::Slide(Some(Dir::Left))));
+        assert_eq!((c.close.0.secs, c.close.1), (0.15, Entry::Gnome));
+        assert_eq!(c.workspaces, (Motion::bezier(0.194, [0.5, 0.5, 0.75, 1.0]), Switch { vertical: false, fade: true, travel: 0.2 }));
+        assert_eq!(c.angle.1, Turn::Loop);
+        // Each of these is a mistake: no `ms` on a spring, no such style, no such side, no half a slide.
+        let c = parse("[animations]\nwindows = { ms = 100 }\nopen = { style = 'popin 0%' }\nclose = { style = 'slide up' }\nworkspaces = { style = 'slide 50%' }").unwrap();
+        assert_eq!(c.warnings.len(), 4, "{:?}", c.warnings);
+    }
+
+    /// Run by hand against the real file: `TILESCAPE_CHECK=~/.aerospace.toml cargo test real_config`.
+    #[test]
+    fn real_config() {
+        let Some(p) = std::env::var_os("TILESCAPE_CHECK") else { return };
+        let c = parse(&std::fs::read_to_string(p).unwrap()).unwrap();
+        println!("{} main keys, {} service keys, warnings {:?}", c.bindings("main").len(), c.bindings("service").len(), c.warnings);
+        assert!(c.warnings.is_empty());
+    }
+}
