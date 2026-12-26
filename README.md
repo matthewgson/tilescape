@@ -16,7 +16,7 @@ macOS then asks for two permissions, under System Settings > Privacy & Security:
 - **Accessibility** is required: it is how windows are moved. Tilescape starts as soon as you allow it.
 - **Screen Recording** is optional and makes the animations smooth. Without it, windows move in steps and workspaces switch at once. Pictures stay in memory and are never saved. Run `brew services restart tilescape` after allowing it.
 
-`tilescape quit` stops it and brings every window back on screen. To remove it: `brew services stop tilescape && brew uninstall tilescape`.
+`tilescape quit` stops it and brings every window back on screen. After an update, run `brew services restart tilescape`: until then the old version goes on, without its smooth animations. To remove it: `brew services stop tilescape && brew uninstall tilescape`.
 
 This is a first release, tested only on macOS 26 with Apple silicon. It should run on macOS 15 or later; please report what you find. SIP stays on.
 
@@ -62,7 +62,7 @@ Modeled on Hyprland's. Names, styles, curves and spring values are the same; onl
 | Setting | What it does |
 |---|---|
 | `windows` | Moving and resizing. A spring by default, so changing direction midway looks natural. |
-| `open`, `close` | `popin 87%`, `slide` or `gnomed` |
+| `open`, `close` | `popin 87%`, `slide` or `gnomed`. A new window that you can already see does not enter this way: it glides to its tile from where its app put it, like any move. |
 | `fade` | How fast windows that open or close appear and vanish |
 | `workspaces` | `slide`, `slidevert`, `fade`, `slidefade 20%`, `slidefadevert 20%` |
 | `border`, `borderangle` | Border colors fade to the focused window and the gradient turns, `once` or in a `loop` |

@@ -68,6 +68,18 @@ impl Layer {
     fn picture(&self, img: &Cf, part: Rect) {
         msg!((); self.id(), c"setContents:", Id = img.id());
         msg!((); self.id(), c"setContentsRect:", Rect = part);
+        msg!((); self.id(), c"setContentsCenter:", Rect = Rect::new(0.0, 0.0, 1.0, 1.0));
+    }
+    /// Show the picture of a window of size `was` much as that window would look at size `to`: the
+    /// top left and the edges keep their size, and the rest stretches. (Stretching a single line
+    /// would do for solid windows, but leaves streaks in translucent ones.)
+    fn extend(&self, scale: f64, was: Rect, to: Rect) {
+        const KEEP: f64 = 0.4;
+        const EDGE: f64 = 24.0;
+        let middle = |was: f64, to: f64| if to > was && was > 4.0 * EDGE { (KEEP, 1.0 - KEEP - EDGE / was) } else { (0.0, 1.0) };
+        let ((x, w), (y, h)) = (middle(was.w, to.w), middle(was.h, to.h));
+        msg!((); self.id(), c"setContentsScale:", f64 = scale);
+        msg!((); self.id(), c"setContentsCenter:", Rect = Rect::new(x, y, w, h));
     }
     /// Blend from what the layer shows now into what it is about to show.
     fn blend(&self, secs: f64) {
@@ -552,6 +564,8 @@ struct Scene {
     before: Vec<Shown>,
     /// New windows that still have to grow in.
     fresh: HashSet<Wid>,
+    /// Where new windows were when their pictures took over, until their borders start there too.
+    entering: HashMap<Wid, Rect>,
     /// Borders of windows that left.
     leaving: Vec<Ring>,
     /// The pictures no longer show what the windows look like now.
@@ -644,14 +658,19 @@ impl Fx {
     /// Cover the monitor with pictures of what is there now, and set them moving.
     pub fn cover(&mut self, c: Change, cfg: &Config) {
         let Some(s) = self.stages.get_mut(&c.mon) else { return };
+        let new = if c.from == c.to { s.arrivals(&c, &self.screens) } else { vec![] };
         if !s.open(&c.from, &c.before, &mut self.dress, &self.screens) {
+            self.snapshots &= ffi::captures();
             return; // No pictures: the change simply happens at once.
         }
         let (now, frame) = (Instant::now(), s.mon.frame);
+        s.enter(&new, &c.after, &mut self.dress);
+        flush();
         let sc = s.scene.as_mut().expect("just opened");
         sc.waiting = c.moving;
         sc.began = now;
         sc.fresh = c.fresh;
+        sc.fresh.retain(|w| !new.iter().any(|n| n.wid == *w));
         sc.stale = c.resized;
         sc.refresh = None;
         sc.hold = None;
@@ -744,6 +763,7 @@ impl Fx {
     pub fn hold(&mut self, mon: u32, ws: (String, usize), shown: &[Shown]) {
         let Some(s) = self.stages.get_mut(&mon).filter(|_| self.snapshots) else { return };
         if s.open(&ws, shown, &mut self.dress, &self.screens) {
+            flush();
             s.scene.as_mut().expect("just opened").hold = Some(Instant::now() + HOLD);
         }
     }
@@ -793,9 +813,13 @@ impl Fx {
             for &(wid, rect, active) in list {
                 let radius = self.dress.radius(wid);
                 let new = !s.rings.of.contains_key(&wid);
+                let from = s.scene.as_mut().and_then(|sc| sc.entering.remove(&wid));
                 let r = s.rings.of.entry(wid).or_insert_with(|| Ring::new(cfg.border));
                 if new {
                     s.rings.layer.add(&r.base);
+                    if let Some(from) = from {
+                        r.shape(from, radius, cfg.border, None);
+                    }
                     if s.scene.as_ref().is_some_and(|sc| sc.incoming.is_none() && sc.fresh.contains(&wid)) {
                         r.held = true;
                         r.base.opacity(0.0);
@@ -804,7 +828,7 @@ impl Fx {
                         r.base.fade(1.0, quick);
                     }
                 }
-                r.shape(rect, radius, cfg.border, motion.filter(|_| !new));
+                r.shape(rect, radius, cfg.border, motion.filter(|_| !new || from.is_some()));
                 if r.paint.is_none_or(|p| p.active != active) {
                     r.paint(active, cfg, motion.is_some());
                 }
@@ -884,7 +908,7 @@ impl Stage {
         msg!((); self.window, c"orderFrontRegardless");
     }
 
-    /// Set up the stage: wallpaper and pictures of the windows as they are.
+    /// Set up the stage: wallpaper and pictures of the windows as they are. `flush` to show it.
     fn open(&mut self, ws: &(String, usize), shown: &[Shown], dress: &mut Dress, screens: &[Rect]) -> bool {
         if self.scene.as_ref().is_some_and(|x| x.lifting) {
             self.clear();
@@ -906,7 +930,6 @@ impl Stage {
             self.scene_layer.opacity(1.0);
             self.scene_layer.hidden(false);
         });
-        flush();
         self.scene = Some(Scene {
             groups: vec![group],
             camera: 0.0,
@@ -918,6 +941,7 @@ impl Stage {
             later: vec![],
             before: vec![],
             fresh: HashSet::new(),
+            entering: HashMap::new(),
             leaving: vec![],
             stale: false,
             refresh: None,
@@ -925,6 +949,53 @@ impl Stage {
             lifting: false,
         });
         true
+    }
+
+    /// New windows are already on screen, where their apps put them. Take them from there: under
+    /// the stage they would vanish, only to come back a moment later. One that opened out of sight,
+    /// behind others or in the corner, is not among these; it enters with the `open` animation.
+    fn arrivals(&mut self, c: &Change, screens: &[Rect]) -> Vec<Shot> {
+        // While a workspace is about to come in, the stage still shows the one before it.
+        if c.fresh.is_empty() || self.scene.as_ref().is_some_and(|sc| sc.incoming.is_some()) {
+            return vec![];
+        }
+        let all = ffi::on_screen_windows();
+        let visible = |a: &Shown| {
+            let i = all.iter().position(|w| w.id == a.wid)?;
+            let (rect, half) = (all[i].frame, all[i].frame.w * all[i].frame.h / 2.0);
+            let ahead = all[..i].iter().filter(|w| c.before.iter().any(|b| b.wid == w.id));
+            let covered: f64 = ahead.map(|w| w.frame.overlap(&rect)).sum();
+            (rect.overlap(&self.mon.frame) > half && covered < half).then_some(Shown { rect, ..*a })
+        };
+        let new: Vec<Shown> = c.after.iter().filter(|a| c.fresh.contains(&a.wid)).filter_map(visible).collect();
+        if new.is_empty() {
+            return vec![];
+        }
+        if self.backdrop.is_none() {
+            self.photograph_backdrop();
+        }
+        self.shoot(&new, screens).unwrap_or_default()
+    }
+
+    /// Put new windows on the open stage, on top of the others.
+    fn enter(&mut self, new: &[Shot], after: &[Shown], dress: &mut Dress) {
+        let (focus, sc) = (self.focus, self.scene.as_mut().expect("open"));
+        let group = sc.groups.last_mut().expect("a scene has a group");
+        at_once(|| {
+            for shot in new {
+                if group.snaps.iter().any(|s| s.wid == shot.wid) {
+                    continue;
+                }
+                let s = Snap::new(shot, dress, focus);
+                let to = after.iter().find(|a| a.wid == shot.wid).map_or(shot.rect, |a| a.rect);
+                s.layer.extend(ffi::image_width(&shot.picture) * shot.part.w / shot.rect.w, shot.rect, to);
+                s.z(group.snaps.len());
+                group.layer.add(&s.shadow);
+                group.layer.add(&s.layer);
+                group.snaps.push(s);
+                sc.entering.insert(shot.wid, shot.rect);
+            }
+        });
     }
 
     fn photograph_backdrop(&mut self) {

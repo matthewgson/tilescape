@@ -66,4 +66,5 @@ brew install -q "$FORMULA"
 jq -e .poured_from_bottle "$(brew --prefix "$FORMULA")/INSTALL_RECEIPT.json" >/dev/null || die "not installed from the bottle"
 [ "$("$(brew --prefix)/bin/tilescape" --version)" = "tilescape $V" ] || die "the installed version is not $V"
 echo "Released Tilescape $V: https://github.com/$REPO/releases/tag/v$V"
-echo "If you use it yourself: brew services restart tilescape"
+# The one running here is still the old version, and its files are gone.
+if pgrep -qf "^$(brew --prefix)/.*/tilescape daemon"; then brew services restart -q tilescape; fi

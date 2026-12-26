@@ -9,7 +9,9 @@
 use crate::geom::{Point, Rect};
 use std::ffi::{CStr, c_char, c_void};
 use std::ptr::null_mut;
-use std::sync::OnceLock;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Mutex, OnceLock, mpsc};
+use std::time::Duration;
 
 pub type Id = *mut c_void;
 pub const NIL: Id = null_mut();
@@ -108,8 +110,10 @@ unsafe extern "C" {
     fn CGColorSpaceCreateDeviceRGB() -> Id;
     fn CGBitmapContextCreate(data: *mut u8, w: usize, h: usize, bits: usize, row: usize, space: Id, info: u32) -> Id;
     fn CGBitmapContextGetData(c: Id) -> *mut u8;
+    fn CGImageGetWidth(i: Id) -> usize;
     fn CGBitmapContextCreateImage(c: Id) -> Id;
     fn GetProcessForPID(pid: i32, psn: *mut u64) -> i32;
+    fn pthread_set_qos_class_self_np(class: u32, priority: i32) -> i32;
 }
 
 unsafe extern "C" {
@@ -323,6 +327,11 @@ pub fn shade(alpha: &[u8], w: usize) -> Option<Cf> {
     }
 }
 
+/// In pixels.
+pub fn image_width(i: &Cf) -> f64 {
+    unsafe { CGImageGetWidth(i.0) as f64 }
+}
+
 // --- Accessibility --------------------------------------------------------------------------
 
 pub const AX_CANNOT_COMPLETE: i32 = -25204;
@@ -480,8 +489,37 @@ pub fn give_keyboard(pid: i32, wid: u32) -> bool {
     true
 }
 
-/// One picture of all `ids` together, as they sit on screen.
+/// One picture of all `ids` together, as they sit on screen. macOS may never answer, for example
+/// once an update has replaced the app on disk. So another thread asks, and nobody waits for long.
 pub fn capture(ids: &[u32]) -> Option<Cf> {
+    type Job = (Vec<u32>, mpsc::Sender<Option<Cf>>);
+    static ASK: OnceLock<Mutex<mpsc::Sender<Job>>> = OnceLock::new();
+    if !captures() {
+        return None;
+    }
+    let ask = ASK.get_or_init(|| {
+        let (tx, rx) = mpsc::channel::<Job>();
+        let run = move || {
+            unsafe { pthread_set_qos_class_self_np(0x21, 0) }; // The main thread waits for this one.
+            rx.iter().for_each(|(ids, reply)| drop(reply.send(pooled(|| capture_now(&ids)))));
+        };
+        std::thread::Builder::new().name("pictures".into()).stack_size(512 << 10).spawn(run).expect("a thread");
+        Mutex::new(tx)
+    });
+    let (tx, rx) = mpsc::channel();
+    ask.lock().expect("not poisoned").send((ids.to_vec(), tx)).ok()?;
+    rx.recv_timeout(Duration::from_millis(400)).unwrap_or_else(|_| {
+        SILENT.store(true, Ordering::Relaxed);
+        eprintln!("tilescape: macOS stopped sending pictures of windows, so animations are plain until Tilescape is restarted");
+        None
+    })
+}
+static SILENT: AtomicBool = AtomicBool::new(false);
+/// Whether macOS has answered every request for a picture so far.
+pub fn captures() -> bool {
+    !SILENT.load(Ordering::Relaxed)
+}
+fn capture_now(ids: &[u32]) -> Option<Cf> {
     let s = sky();
     // 1<<11: without shadows; 1<<8: at full resolution.
     let a = Cf::own(unsafe { (s.capture?)(s.cid, ids.as_ptr(), ids.len() as i32, 1 << 11 | 1 << 8) })?;
@@ -551,7 +589,7 @@ pub fn on_screen_windows() -> Vec<ServerWindow> {
 
 /// Whether Tilescape may take pictures of windows; `ask` shows the system prompt (once, ever).
 pub fn may_capture(ask: bool) -> bool {
-    unsafe { CGPreflightScreenCaptureAccess() || (ask && CGRequestScreenCaptureAccess()) }
+    captures() && unsafe { CGPreflightScreenCaptureAccess() || (ask && CGRequestScreenCaptureAccess()) }
 }
 
 // --- Displays and the pointer ---------------------------------------------------------------

@@ -2,7 +2,9 @@
 //! on the built-in display if there is one. They never take the keyboard, and they carry no close
 //! button, which makes AeroSpace treat them as popups and leave them alone. One line per window number.
 //! With `glass`, every other window is translucent and blurs what is behind it. With `demo`, they
-//! show made-up programs over a landscape, for recordings (scripts/demo.sh).
+//! show made-up programs over a landscape, for recordings (scripts/demo.sh). With `busy`, the app
+//! answers nobody for 150 ms after opening a window, as real ones do. With `behind`, every fourth
+//! window opens behind the others.
 //! `SIGUSR1` opens one more and `SIGUSR2` closes the newest. Drive Tilescape on them with
 //! scripts/sandbox.sh.
 #![allow(dead_code)]
@@ -77,7 +79,11 @@ fn open(min_width: f64) {
     msg!((); t, c"setAutoresizingMask:", u64 = 8); // stay at the top
     msg!((); msg!(Id; w, c"contentView"), c"addSubview:", Id = t);
     msg!((); w, c"setFrame:display:", Rect = r, bool = false);
-    msg!((); w, c"orderFrontRegardless");
+    if has("behind") && i % 4 == 3 {
+        msg!((); w, c"orderBack:", Id = NIL);
+    } else {
+        msg!((); w, c"orderFrontRegardless");
+    }
     if glass {
         msg!((); w, c"setOpaque:", bool = false);
         unsafe { blur(msg!(i64; w, c"windowNumber") as u32) };
@@ -132,6 +138,10 @@ fn main() {
             }
             if MORE.swap(false, Ordering::Relaxed) {
                 open(min);
+                if has("busy") {
+                    msg!((); class(c"CATransaction"), c"flush");
+                    std::thread::sleep(std::time::Duration::from_millis(150));
+                }
             }
             if FEWER.swap(false, Ordering::Relaxed) {
                 let all = msg!(Id; app, c"windows");
