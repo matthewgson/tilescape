@@ -138,7 +138,7 @@ unsafe impl Sync for Cf {}
 impl Cf {
     /// Take over a reference that a Create/Copy function returned.
     pub fn own(o: Id) -> Option<Cf> {
-        (!o.is_null()).then_some(Cf(o))
+        if o.is_null() { None } else { Some(Cf(o)) }
     }
     /// Keep an object that someone else owns.
     pub fn keep(o: Id) -> Option<Cf> {
@@ -610,5 +610,12 @@ mod tests {
         let w = all.iter().find(|w| w.layer == 0 && w.frame.w > 50.0).expect("some ordinary window");
         assert!(window_bounds(w.id).is_some_and(|b| b.near(&w.frame, 1.0)));
         assert!(server_window(u32::MAX - 1).is_none());
+    }
+
+    #[test]
+    fn nothing_from_macos_is_none() {
+        assert!(Cf::own(NIL).is_none());
+        // A display that has just been unplugged has no UUID.
+        assert_eq!(display_key(0xdead), "57005");
     }
 }
