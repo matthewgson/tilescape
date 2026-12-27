@@ -1,6 +1,6 @@
 [package]
 name = "tilescape"
-version = "0.1.2"
+version = "0.1.3"
 edition = "2024"
 description = "Tilescape: a fast, animated tiling window manager for macOS"
 license = "MIT"
