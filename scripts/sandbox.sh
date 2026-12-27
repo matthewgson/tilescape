@@ -23,10 +23,11 @@ halt() {
   rm -f "$TILESCAPE_DIR/$1.pid"
 }
 # The keyboard must stay where it is: undo everything if one of ours ever gets to the front.
+# (By number: the user's own Tilescape has the same name and holds the keyboard on an empty workspace.)
 guard() {
-  case $(lsappinfo info -only name "$(lsappinfo front)") in
-    *'"Tilescape'*|*'"tilescape'*) "$0" stop; echo "$1 took the focus; stopped" >&2; exit 1 ;;
-  esac
+  if [ "$(lsappinfo info -only pid "$(lsappinfo front)")" = "\"pid\"=$(cat "$TILESCAPE_DIR/$1.pid")" ]; then
+    "$0" stop; echo "$1 took the focus; stopped" >&2; exit 1
+  fi
 }
 case ${1:-} in
   start)
@@ -40,11 +41,11 @@ case ${1:-} in
     open -g -n --stdout "$TILESCAPE_DIR/windows" "$app" --args "${2:-3}" "${3:-100}" "${@:4}"
     until [ -s "$TILESCAPE_DIR/windows" ]; do sleep 0.02; done
     pgrep -f "$app/Contents/MacOS/TilescapeWindows" > "$TILESCAPE_DIR/windows.pid"
-    guard "the test windows"
+    guard windows
     TILESCAPE_ONLY_PIDS=$(cat "$TILESCAPE_DIR/windows.pid") TILESCAPE_ONLY_MONITOR=${TILESCAPE_SANDBOX_MONITOR:-built-in} TILESCAPE_HANDS_OFF=1 TILESCAPE_TRACE=1 \
       $bin daemon --answer-aerospace > "$TILESCAPE_DIR/log" 2>&1 & echo $! > "$TILESCAPE_DIR/tilescape.pid"
     for _ in $(seq 100); do grep -q '^tilescape: started' "$TILESCAPE_DIR/log" && break; sleep 0.02; done
-    guard Tilescape
+    guard tilescape
     ;;
   tilescape) shift; $bin "$@" ;;
   film) shift; target/release/examples/film "$@" ;;

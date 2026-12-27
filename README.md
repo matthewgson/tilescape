@@ -55,6 +55,8 @@ cp "$(brew --prefix)/share/tilescape/tilescape.toml" ~/.config/tilescape/
 
 The format is [AeroSpace's](https://nikitabobko.github.io/AeroSpace/guide) plus the tables `[animations]`, `[border]` and `[tilescape]`. AeroSpace rejects those, so keep them out of a file that both should read. `tilescape check-config` finds mistakes and `tilescape reload-config` applies changes.
 
+With several monitors, workspaces live on the main one, except those that you pin (`workspace-to-monitor-force-assignment`) or move to another. When a monitor goes away, its workspaces wait on the main one until it is back.
+
 ## Animations
 
 Modeled on Hyprland's. Names, styles, curves and spring values are the same; only the syntax is TOML.

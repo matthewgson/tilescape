@@ -81,7 +81,8 @@ pub struct Ws {
     pub tree: Tree,
     pub floats: Vec<Wid>,
     pub mon: u32,
-    /// Key of the monitor the user last put it on, to go back to when that monitor returns.
+    /// Key of the monitor it lives on, to go back to when that monitor returns. None: the main
+    /// one, whichever that is.
     home: Option<String>,
     /// The last focused window, tiled or floating.
     recent: Option<Wid>,
@@ -143,6 +144,8 @@ pub struct World {
     pub mins: HashMap<Wid, (f64, f64)>,
     /// The workspace on each monitor.
     active: HashMap<u32, String>,
+    /// Monitors, by key, and what they showed when displays changed, the latest last.
+    showed: Vec<(String, String)>,
     focus_ws: String,
     prev_ws: String,
     prev_win: Option<Wid>,
@@ -162,6 +165,7 @@ impl World {
             apps: HashMap::new(),
             mins: HashMap::new(),
             active: HashMap::new(),
+            showed: vec![],
             focus_ws: String::new(),
             prev_ws: String::new(),
             prev_win: None,
@@ -187,8 +191,9 @@ impl World {
     }
     fn ws_mut(&mut self, name: &str) -> &mut Ws {
         if self.ws(name).is_none() {
-            let mon = self.wanted_monitor(name, None).unwrap_or(self.ws(&self.focus_ws).map_or(self.mons[0].id, |w| w.mon));
-            let ws = Ws { name: name.into(), tree: self.blank_tree(mon), floats: vec![], mon, home: None, recent: None };
+            let here = if self.cfg.persistent.iter().any(|p| p == name) { self.main_monitor() } else { self.focused_monitor() };
+            let (mon, home) = self.wanted_monitor(name, None).map_or_else(|| (here, self.home_on(here)), |m| (m, None));
+            let ws = Ws { name: name.into(), tree: self.blank_tree(mon), floats: vec![], mon, home, recent: None };
             self.wss.push(ws);
             self.sort();
         }
@@ -248,26 +253,44 @@ impl World {
         pinned.or_else(|| self.mons.iter().find(|m| Some(m.key.as_str()) == home)).map(|m| m.id)
     }
 
-    /// Displays changed. Workspaces go home when their monitor returns, and move to the main
-    /// monitor when it leaves; each monitor keeps showing what it showed.
+    /// The one with the menu bar. While displays change, macOS may not name any.
+    fn main_monitor(&self) -> u32 {
+        self.mons.iter().find(|m| m.main).unwrap_or(&self.mons[0]).id
+    }
+
+    /// What `Ws::home` is for a workspace that lives on this monitor.
+    fn home_on(&self, mon: u32) -> Option<String> {
+        (mon != self.main_monitor()).then(|| self.mon(mon).key.clone())
+    }
+
+    fn settle(&mut self, name: &str, mon: u32) {
+        let home = self.home_on(mon);
+        let ws = self.ws_mut(name);
+        (ws.mon, ws.home) = (mon, home);
+    }
+
+    /// Displays changed. A workspace that is not pinned lives on the main monitor, or on the other
+    /// one that it was put on. It goes home when its monitor returns, and stays on the main one
+    /// until then. The focused workspace stays in view, and the other monitors show what they
+    /// showed before.
     pub fn set_monitors(&mut self, mut mons: Vec<Monitor>) {
         if mons.is_empty() {
             return; // Asleep: keep everything until a display is back.
         }
         mons.sort_by(|a, b| (a.frame.x, a.frame.y).partial_cmp(&(b.frame.x, b.frame.y)).expect("finite"));
-        let was: HashMap<String, String> = self.mons.iter().filter_map(|m| Some((m.key.clone(), self.active.get(&m.id)?.clone()))).collect();
+        for m in &self.mons {
+            let now = (m.key.clone(), self.active_on(m.id).to_string());
+            self.showed.retain(|s| *s != now);
+            self.showed.push(now);
+        }
         let old = std::mem::replace(&mut self.mons, mons);
         for name in self.cfg.persistent.clone() {
             self.ws_mut(&name);
         }
-        let main = self.mons.iter().find(|m| m.main).unwrap_or(&self.mons[0]).id;
+        let main = self.main_monitor();
         for i in 0..self.wss.len() {
             let ws = &self.wss[i];
-            let stay = || {
-                let key = &old.iter().find(|m| m.id == ws.mon)?.key;
-                self.mons.iter().find(|m| m.key == *key).map(|m| m.id)
-            };
-            let mon = self.wanted_monitor(&ws.name, ws.home.as_deref()).or_else(stay).unwrap_or(main);
+            let mon = self.wanted_monitor(&ws.name, ws.home.as_deref()).unwrap_or(main);
             if let Some(from) = old.iter().find(|m| m.id == ws.mon).filter(|m| m.id != mon).map(|m| m.frame) {
                 let to = self.mon(mon).visible;
                 for f in self.wss[i].floats.clone() {
@@ -280,14 +303,17 @@ impl World {
         let ids: Vec<(u32, String)> = self.mons.iter().map(|m| (m.id, m.key.clone())).collect();
         for (id, key) in ids {
             let here = |w: &&Ws| w.mon == id;
-            let keep = was.get(&key).filter(|n| self.ws(n).is_some_and(|w| w.mon == id)).cloned();
-            let focused = Some(self.focus_ws.clone()).filter(|n| self.ws(n).is_some_and(|w| w.mon == id));
+            let mine = |n: &&String| self.ws(n).is_some_and(|w| w.mon == id);
+            let focused = Some(&self.focus_ws).filter(mine).cloned();
+            let keep = self.showed.iter().rev().filter(|s| s.0 == key).map(|s| &s.1).find(mine).cloned();
             let any = || {
                 let mine = || self.wss.iter().filter(here);
                 mine().find(|w| self.occupied(w)).or_else(|| mine().next()).map(|w| w.name.clone())
             };
-            let pick = keep.or(focused).or_else(any).unwrap_or_else(|| self.spare_ws());
-            self.ws_mut(&pick).mon = id;
+            let pick = focused.or(keep).or_else(any).unwrap_or_else(|| self.spare_ws());
+            if self.ws(&pick).is_none_or(|w| w.mon != id) {
+                self.settle(&pick, id);
+            }
             self.active.insert(id, pick);
         }
         if !self.visible(&self.focus_ws) {
@@ -605,20 +631,19 @@ impl World {
             return;
         }
         let (a, b) = (self.mon(from).visible, self.mon(mon).visible);
-        let key = self.mon(mon).key.clone();
         for f in self.ws_mut(name).floats.clone() {
             self.wins.entry(f).and_modify(|w| w.float = w.float.offset(b.x - a.x, b.y - a.y).clamp_into(&b));
         }
-        let ws = self.ws_mut(name);
-        ws.mon = mon;
-        ws.home = Some(key);
+        self.settle(name, mon);
         if self.active_on(from) == name {
             // The monitor it left shows its next workspace, preferably one with windows.
             let mine = || self.wss.iter().filter(|w| w.mon == from && w.name != name);
             let prev = mine().find(|w| w.name == self.prev_ws);
             let next = prev.or_else(|| mine().find(|w| self.occupied(w))).or_else(|| mine().next()).map(|w| w.name.clone());
             let next = next.unwrap_or_else(|| self.spare_ws());
-            self.ws_mut(&next).mon = from;
+            if self.ws(&next).is_none_or(|w| w.mon != from) {
+                self.settle(&next, from);
+            }
             self.active.insert(from, next);
             self.active.insert(mon, name.into());
         }
@@ -933,12 +958,14 @@ impl World {
                     }
                 }
                 ["on", key, name] => {
-                    if let Some(id) = self.mons.iter().find(|m| m.key == key).map(|m| m.id) {
-                        self.ws_mut(name).mon = id;
-                        self.active.insert(id, name.into());
+                    // Unless it only was there because its own monitor was missing.
+                    let home = self.ws_mut(name).home.clone();
+                    let lives = self.wanted_monitor(name, home.as_deref()).unwrap_or(self.main_monitor());
+                    if self.mon(lives).key == key {
+                        self.active.insert(lives, name.into());
                     }
                 }
-                ["focus", name] if self.visible(name) => self.focus_ws = name.into(),
+                ["focus", name] if self.ws(name).is_some() => self.focus_ws = name.into(),
                 _ => {}
             }
         }
@@ -1154,6 +1181,69 @@ mod tests {
         assert_eq!(w.active_on(1), "Q");
         w.set_monitors(vec![big(), laptop()]);
         assert_eq!((w.active_on(1), w.active_on(2)), ("Q", "P"));
+    }
+
+    #[test]
+    fn turning_the_main_monitor_off_and_on_changes_nothing() {
+        let c = "persistent-workspaces = ['1','2','9','A','M','P','Q','R','0','Z']\n[workspace-to-monitor-force-assignment]\nP = 'built-in'\n0 = 'built-in'";
+        let mut w = World::new(config::parse(c).unwrap(), vec![big(), laptop()]);
+        let alone = || Monitor { main: true, ..mon(2, "Built-in Retina Display", Rect::new(0.0, 0.0, 1728.0, 1117.0)) };
+        let on = |w: &World, id: u32| w.wss.iter().filter(|x| x.mon == id).map(|x| x.name.clone()).collect::<String>();
+        run(&mut w, "workspace 0");
+        run(&mut w, "workspace Q");
+        open(&mut w, 10, &[1]);
+        let before = w.place();
+        w.set_monitors(vec![alone()]);
+        assert_eq!((w.active_on(2), w.focused_ws()), ("Q", "Q"), "the work in hand stays in view");
+        w.set_monitors(vec![]); // asleep
+        // It returns under another number, and is the main one again only a moment later.
+        let back = |main| Monitor { id: 7, main, ..big() };
+        w.set_monitors(vec![back(false), alone()]);
+        w.set_monitors(vec![back(true), laptop()]);
+        assert_eq!((on(&w, 7).as_str(), on(&w, 2).as_str()), ("129AMQRZ", "P0"));
+        assert_eq!((w.active_on(7), w.active_on(2), w.focused_ws()), ("Q", "0", "Q"));
+        let same = |p: &Placement| p.shown.iter().map(|s| (s.wid, s.rect)).collect::<Vec<_>>();
+        assert_eq!(same(&w.place()), same(&before));
+        // Working on the laptop alone, the letters used there go to the big screen as well.
+        w.set_monitors(vec![alone()]);
+        run(&mut w, "workspace R");
+        w.set_monitors(vec![back(true), laptop()]);
+        assert_eq!((w.active_on(7), on(&w, 2).as_str(), w.focused_ws()), ("R", "P0", "R"));
+    }
+
+    #[test]
+    fn the_first_big_monitor_takes_the_letters() {
+        let c = "persistent-workspaces = ['1','P','Q','R']\n[workspace-to-monitor-force-assignment]\nP = 'built-in'";
+        let alone = || Monitor { main: true, ..mon(2, "Built-in Retina Display", Rect::new(0.0, 0.0, 1728.0, 1117.0)) };
+        let mut w = World::new(config::parse(c).unwrap(), vec![alone()]);
+        run(&mut w, "workspace Q");
+        open(&mut w, 10, &[1]);
+        let saved = w.save();
+        w.set_monitors(vec![big(), laptop()]);
+        assert_eq!((w.active_on(1), w.active_on(2), w.focused_ws()), ("Q", "P", "Q"));
+        // The same when Tilescape starts again after the monitor came.
+        let mut n = World::new(config::parse(c).unwrap(), vec![big(), laptop()]);
+        n.restore(&saved);
+        assert_eq!((n.active_on(1), n.active_on(2), n.focused_ws()), ("Q", "P", "Q"));
+    }
+
+    #[test]
+    fn a_workspace_of_a_side_monitor_returns_to_it() {
+        // Nothing is pinned, so the laptop shows a spare workspace, and that one is its own.
+        let c = "persistent-workspaces = ['1','2','3']";
+        let mut w = World::new(config::parse(c).unwrap(), vec![big(), laptop()]);
+        assert_eq!((w.active_on(1), w.active_on(2)), ("1", "3"));
+        let mut n = World::new(config::parse(c).unwrap(), vec![big(), laptop()]);
+        run(&mut w, "workspace 3");
+        open(&mut w, 10, &[1]);
+        n.restore(&w.save());
+        assert_eq!((n.active_on(1), n.active_on(2), n.focused_ws()), ("1", "3", "3"));
+        w.set_monitors(vec![Monitor { main: true, ..laptop() }]);
+        w.set_monitors(vec![big(), laptop()]);
+        assert_eq!((w.active_on(1), w.active_on(2), w.focused_ws()), ("1", "3", "3"));
+        w.set_monitors(vec![big()]);
+        w.set_monitors(vec![big(), laptop()]);
+        assert_eq!((w.active_on(1), w.active_on(2), w.focused_ws()), ("1", "3", "3"));
     }
 
     #[test]
