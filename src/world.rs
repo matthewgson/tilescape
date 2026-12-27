@@ -133,6 +133,8 @@ pub enum Verdict {
 
 /// How long echoes of our own focus requests, and of windows closing, can keep arriving.
 const ECHO: Duration = Duration::from_millis(600);
+/// How long a program may take to come to the front after it opened a window.
+const SETTLE: Duration = Duration::from_millis(1500);
 
 pub struct World {
     pub cfg: Config,
@@ -153,6 +155,10 @@ pub struct World {
     pub enabled: bool,
     asked: Vec<(Wid, Instant)>,
     guard: Option<Instant>,
+    /// Processes that open their windows on a certain workspace.
+    opens_on: HashMap<i32, String>,
+    /// Windows that opened that way, and when. One so new did not come to the front by the user's wish.
+    sent_off: Vec<(Wid, Instant)>,
 }
 
 impl World {
@@ -173,6 +179,8 @@ impl World {
             enabled: true,
             asked: vec![],
             guard: None,
+            opens_on: HashMap::new(),
+            sent_off: vec![],
         };
         w.set_monitors(mons);
         w
@@ -374,6 +382,10 @@ impl World {
                 continue;
             }
             self.adopt(pid, r);
+            if self.opens_on.contains_key(&pid) {
+                self.sent_off.retain(|s| now.duration_since(s.1) < SETTLE);
+                self.sent_off.push((r.id, now));
+            }
             fresh.push(r.id);
         }
         for g in gone {
@@ -408,7 +420,9 @@ impl World {
             let kind = if w.tree.contains(r.id) { Kind::Tile } else if w.floats.contains(&r.id) { Kind::Float } else { return None };
             Some((w.name.clone(), kind))
         });
-        let (ws, kind) = saved.clone().unwrap_or_else(|| (self.focus_ws.clone(), r.kind));
+        let using = self.focused().is_some_and(|w| self.wins[&w].pid == pid);
+        let told = self.opens_on.get(&pid).filter(|_| !using).cloned();
+        let (ws, kind) = saved.clone().unwrap_or_else(|| (told.unwrap_or(self.focus_ws.clone()), r.kind));
         let area = self.mon(self.ws(&ws).map_or(0, |w| w.mon)).visible;
         self.wins.insert(
             r.id,
@@ -489,6 +503,7 @@ impl World {
     pub fn app_gone(&mut self, pid: i32, now: Instant) {
         self.sync_app(pid, &[], now);
         self.apps.remove(&pid);
+        self.opens_on.remove(&pid);
     }
 
     pub fn app_hidden(&mut self, pid: i32, hidden: bool, now: Instant) {
@@ -559,6 +574,7 @@ impl World {
     pub fn native_focus(&mut self, wid: Wid, alive: bool, now: Instant) -> Verdict {
         let Some(win) = self.wins.get(&wid) else { return Verdict::Ignore };
         let ws = win.ws.clone();
+        let uninvited = self.sent_off.iter().any(|s| s.0 == wid && now.duration_since(s.1) < SETTLE);
         if self.focused() == Some(wid) && self.focus_ws == ws {
             self.asked.clear();
             return Verdict::Ignore;
@@ -569,7 +585,7 @@ impl World {
             return Verdict::Ignore;
         }
         let forced = !alive || self.guard.is_some_and(|g| now < g);
-        if forced && !self.visible(&ws) {
+        if forced && !self.visible(&ws) || uninvited && self.focus_ws != ws {
             return Verdict::Reject;
         }
         self.focus_window(wid);
@@ -732,6 +748,12 @@ impl World {
                 if let Some(name) = self.resolve_ws(to) {
                     self.send_to_ws(wid, &name, *follow);
                 }
+            }
+            Command::OpenOn { pid, ws } => {
+                match ws {
+                    Some(ws) => self.opens_on.insert(*pid, ws.clone()),
+                    None => self.opens_on.remove(pid),
+                };
             }
             Command::ToMonitor { to, wrap, follow } => {
                 let wid = need()?;
@@ -1244,6 +1266,38 @@ mod tests {
         w.set_monitors(vec![big()]);
         w.set_monitors(vec![big(), laptop()]);
         assert_eq!((w.active_on(1), w.active_on(2), w.focused_ws()), ("1", "3", "3"));
+    }
+
+    #[test]
+    fn a_program_opens_its_windows_where_it_was_told() {
+        let mut w = world();
+        open(&mut w, 10, &[1]);
+        run(&mut w, "open-windows-on 5 --pid 20");
+        let (before, t) = (w.place().shown, Instant::now());
+        w.sync_app(20, &[rep(7, Kind::Tile)], t);
+        assert_eq!((w.wins[&7].ws.as_str(), w.focused_ws(), w.focused()), ("5", "1", Some(1)));
+        assert_eq!(w.place().shown, before, "nothing moves in front of the user");
+        // It may come to the front by itself, but only the user can go there. Telling it again, or
+        // telling it another place, changes nothing for the window that is already open.
+        run(&mut w, "open-windows-on 5 --pid 20");
+        assert_eq!(w.native_focus(7, true, t + Duration::from_millis(300)), Verdict::Reject);
+        run(&mut w, "open-windows-on 6 --pid 20");
+        assert_eq!(w.wins[&7].ws, "5");
+        assert_eq!(w.native_focus(7, true, t + Duration::from_millis(900)), Verdict::Reject);
+        assert_eq!(w.focused_ws(), "1");
+        assert_eq!(w.native_focus(7, true, t + Duration::from_secs(5)), Verdict::Accepted);
+        assert_eq!(w.focused_ws(), "5");
+        // Someone using the program gets its windows where they are.
+        run(&mut w, "move-node-to-workspace --focus-follows-window 3");
+        w.sync_app(20, &[rep(7, Kind::Tile), rep(8, Kind::Tile)], t);
+        assert_eq!(w.wins[&8].ws, "3");
+        run(&mut w, "workspace 1");
+        run(&mut w, "open-windows-on current --pid 20");
+        w.sync_app(20, &[rep(7, Kind::Tile), rep(8, Kind::Tile), rep(9, Kind::Tile)], t);
+        assert_eq!(w.wins[&9].ws, "1");
+        run(&mut w, "open-windows-on 5 --pid 20");
+        w.app_gone(20, t);
+        assert!(w.opens_on.is_empty());
     }
 
     #[test]

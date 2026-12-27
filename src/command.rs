@@ -38,6 +38,8 @@ pub enum Command {
     Workspace { to: WsRef, back: bool },
     WorkspaceBack,
     ToWorkspace { to: WsRef, window: Option<Wid>, follow: bool },
+    /// Where a process opens its windows; None: where the user is, like everyone else.
+    OpenOn { pid: i32, ws: Option<String> },
     ToMonitor { to: MonRef, wrap: bool, follow: bool },
     WorkspaceToMonitor { to: MonRef, wrap: bool },
     Layout(Vec<Word>),
@@ -66,7 +68,7 @@ impl Command {
     /// Whether the user expects the keyboard to be in a tiled window afterward.
     pub fn moves_focus(&self) -> bool {
         use Command::*;
-        !matches!(self, Mode(_) | Reload | Exec(_) | MoveMouse { .. } | Enable(_) | Quit | ToWorkspace { window: Some(_), .. })
+        !matches!(self, Mode(_) | Reload | Exec(_) | MoveMouse { .. } | Enable(_) | Quit | OpenOn { .. } | ToWorkspace { window: Some(_), .. })
     }
 }
 
@@ -104,7 +106,7 @@ pub fn parse(text: &str) -> Result<Command, String> {
 pub fn parse_args(args: &[String]) -> Result<Command, String> {
     let (name, rest) = args.split_first().ok_or("empty command")?;
     let (mut flags, mut pos) = (vec![], vec![]);
-    let mut window = None;
+    let (mut window, mut pid) = (None, None);
     let mut it = rest.iter();
     while let Some(a) = it.next() {
         match a.as_str() {
@@ -112,6 +114,7 @@ pub fn parse_args(args: &[String]) -> Result<Command, String> {
                 let id = it.next().and_then(|v| v.parse().ok()).ok_or("--window-id needs a number")?;
                 window = Some(id);
             }
+            "--pid" => pid = Some(it.next().and_then(|v| v.parse().ok()).ok_or("--pid needs a number")?),
             // Accepted for AeroSpace configs; Tilescape always behaves as their defaults do.
             "--boundaries" | "--boundaries-action" => drop(it.next()),
             f if f.starts_with("--") => flags.push(f),
@@ -167,6 +170,10 @@ pub fn parse_args(args: &[String]) -> Result<Command, String> {
         "workspace" => Command::Workspace { to: ws()?, back: has("--auto-back-and-forth") },
         "workspace-back-and-forth" => Command::WorkspaceBack,
         "move-node-to-workspace" => Command::ToWorkspace { to: ws()?, window, follow },
+        "open-windows-on" => {
+            let ws = first.ok_or("open-windows-on: which workspace? ('current' for the one in use)")?;
+            Command::OpenOn { pid: pid.ok_or("open-windows-on: which process? (--pid)")?, ws: (ws != "current").then(|| ws.into()) }
+        }
         "move-node-to-monitor" => Command::ToMonitor { to: mon()?, wrap, follow },
         "move-workspace-to-monitor" => Command::WorkspaceToMonitor { to: mon()?, wrap },
         "layout" => {
@@ -231,6 +238,9 @@ mod tests {
             parse("move-node-to-workspace --window-id 45 Q"),
             Ok(ToWorkspace { to: WsRef::Name("Q".into()), window: Some(45), follow: false })
         );
+        assert_eq!(parse("open-windows-on R --pid 7"), Ok(OpenOn { pid: 7, ws: Some("R".into()) }));
+        assert_eq!(parse("open-windows-on --pid 7 current"), Ok(OpenOn { pid: 7, ws: None }));
+        assert!(parse("open-windows-on R").is_err() && parse("open-windows-on --pid 7").is_err());
         assert_eq!(parse("exec-and-forget echo 'a  b' | cat"), Ok(Exec("echo 'a  b' | cat".into())));
         assert!(matches!(parse("layout tiles horizontal vertical"), Ok(Layout(w)) if w.len() == 3));
     }

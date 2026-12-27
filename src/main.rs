@@ -34,6 +34,8 @@ Commands, as in key bindings:
   workspace NAME|next|prev          move-node-to-workspace NAME  workspace-back-and-forth
   focus-monitor DIR|next|prev       move-node-to-monitor DIR     move-workspace-to-monitor DIR
   fullscreen  close  balance-sizes  flatten-workspace-tree  mode NAME  reload-config
+  open-windows-on NAME --pid PID    for programs that work in the background: PID's new windows go to
+                                    that workspace and leave the focus alone ('current' ends it)
 
 Questions (options and %{...} formats as in AeroSpace):
   list-workspaces  list-windows  list-monitors  list-modes  list-apps  list-bindings";
