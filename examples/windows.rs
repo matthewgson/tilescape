@@ -5,8 +5,8 @@
 //! show made-up programs over a landscape, for recordings (scripts/demo.sh). With `busy`, the app
 //! answers nobody for 150 ms after opening a window, as real ones do. With `behind`, every fourth
 //! window opens behind the others.
-//! `SIGUSR1` opens one more and `SIGUSR2` closes the newest. Drive Tilescape on them with
-//! scripts/sandbox.sh.
+//! `SIGUSR1` opens one more, `SIGUSR2` closes the newest, and `SIGWINCH` puts the first on a
+//! full-screen Space or takes it back. Drive Tilescape on them with scripts/sandbox.sh.
 #![allow(dead_code)]
 
 #[path = "../src/ffi.rs"]
@@ -23,6 +23,7 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 static MORE: AtomicBool = AtomicBool::new(false);
 static FEWER: AtomicBool = AtomicBool::new(false);
+static FULL: AtomicBool = AtomicBool::new(false);
 static OPENED: AtomicUsize = AtomicUsize::new(0);
 
 fn has(word: &str) -> bool {
@@ -60,6 +61,7 @@ fn open(min_width: f64) {
     }
     msg!((); w, c"setAccessibilityCloseButton:", Id = NIL);
     msg!((); w, c"setContentMinSize:", ffi::Size = ffi::Size { w: min_width, h: 60.0 });
+    msg!((); w, c"setCollectionBehavior:", u64 = 1 << 7); // Like real ones: may fill the screen, stays out of others' full screen.
     let hue = (k * 0.23 + 0.55) % 1.0;
     let color = msg!(Id; class(c"NSColor"), c"colorWithHue:saturation:brightness:alpha:", f64 = hue, f64 = 0.5, f64 = 0.35, f64 = 1.0);
     let (demo, glass) = (has("demo"), (has("glass") || has("demo")) && i.is_multiple_of(2));
@@ -88,8 +90,31 @@ fn open(min_width: f64) {
         msg!((); w, c"setOpaque:", bool = false);
         unsafe { blur(msg!(i64; w, c"windowNumber") as u32) };
     }
+    unsafe { join_first(w) };
     println!("{}", msg!(i64; w, c"windowNumber"));
     let _ = std::io::stdout().flush();
+}
+
+/// While another app fills the screen, macOS opens windows of ordinary apps on the desktop behind it,
+/// but those of background apps, as this one, in front. So go where the first window is.
+unsafe fn join_first(w: Id) {
+    unsafe extern "C" {
+        fn CGSMainConnectionID() -> i32;
+        fn CGSCopySpacesForWindows(cid: i32, mask: i32, windows: Id) -> Id;
+        fn CGSMoveWindowsToManagedSpace(cid: i32, windows: Id, space: u64);
+    }
+    let list = |w: Id| {
+        let n = msg!(Id; class(c"NSNumber"), c"numberWithLongLong:", i64 = msg!(i64; w, c"windowNumber"));
+        msg!(Id; class(c"NSArray"), c"arrayWithObject:", Id = n)
+    };
+    unsafe {
+        let first = msg!(Id; msg!(Id; msg!(Id; class(c"NSApplication"), c"sharedApplication"), c"windows"), c"objectAtIndex:", usize = 0);
+        let cid = CGSMainConnectionID();
+        let space = |w: Id| msg!(u64; msg!(Id; CGSCopySpacesForWindows(cid, 7, list(w)), c"firstObject"), c"unsignedLongLongValue");
+        if space(first) != 0 && space(first) != space(w) {
+            CGSMoveWindowsToManagedSpace(cid, list(w), space(first));
+        }
+    }
 }
 
 /// Blur what is behind a window, the way terminals do it.
@@ -111,7 +136,11 @@ fn main() {
     extern "C" fn fewer(_: i32) {
         FEWER.store(true, Ordering::Relaxed);
     }
+    extern "C" fn full(_: i32) {
+        FULL.store(true, Ordering::Relaxed);
+    }
     unsafe {
+        signal(28, full);
         signal(30, more);
         signal(31, fewer);
     }
@@ -142,6 +171,10 @@ fn main() {
                     msg!((); class(c"CATransaction"), c"flush");
                     std::thread::sleep(std::time::Duration::from_millis(150));
                 }
+            }
+            if FULL.swap(false, Ordering::Relaxed) {
+                let first = msg!(Id; msg!(Id; app, c"windows"), c"objectAtIndex:", usize = 0);
+                msg!((); first, c"toggleFullScreen:", Id = NIL);
             }
             if FEWER.swap(false, Ordering::Relaxed) {
                 let all = msg!(Id; app, c"windows");

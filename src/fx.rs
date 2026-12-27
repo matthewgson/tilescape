@@ -852,8 +852,8 @@ impl Stage {
         msg!((); w, c"setIgnoresMouseEvents:", bool = true);
         msg!((); w, c"setLevel:", i64 = LEVEL);
         msg!((); w, c"setAnimationBehavior:", i64 = 2);
-        // On every Space, hidden in Mission Control, skipped by window cycling.
-        msg!((); w, c"setCollectionBehavior:", u64 = 1 | 1 << 3 | 1 << 6);
+        // On every Space, hidden in Mission Control, skipped by window cycling, never over a full-screen app.
+        msg!((); w, c"setCollectionBehavior:", u64 = 1 | 1 << 3 | 1 << 6 | 1 << 9);
         let root = Layer::new();
         let view = msg!(Id; w, c"contentView");
         msg!((); view, c"setLayer:", Id = root.id());

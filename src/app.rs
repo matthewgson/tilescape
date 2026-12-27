@@ -38,6 +38,8 @@ pub enum Event {
     AppActivated(i32),
     AppHidden(i32, bool),
     ScreensChanged,
+    /// An app went full screen or came back, or the user went to another Space.
+    SpaceChanged,
     Woke,
     MouseUp,
     Stop,
@@ -214,6 +216,9 @@ fn watch_system() {
         if what == "NSWorkspaceDidWakeNotification" || what == "NSWorkspaceSessionDidBecomeActiveNotification" {
             return post(Event::Woke);
         }
+        if what == "NSWorkspaceActiveSpaceDidChangeNotification" {
+            return post(Event::SpaceChanged);
+        }
         let app = msg!(Id; msg!(Id; note, c"userInfo"), c"objectForKey:", Id = name!("NSWorkspaceApplicationKey"));
         if app.is_null() {
             return;
@@ -246,6 +251,7 @@ fn watch_system() {
         name!("NSWorkspaceDidUnhideApplicationNotification"),
         name!("NSWorkspaceDidWakeNotification"),
         name!("NSWorkspaceSessionDidBecomeActiveNotification"),
+        name!("NSWorkspaceActiveSpaceDidChangeNotification"),
     ] {
         observe(ws, n, workspace);
     }
@@ -406,6 +412,12 @@ impl App {
                 let wins = &self.world.wins;
                 self.fx.forget(|w| wins.contains_key(&w));
                 self.touch(true);
+                // The first window of an empty workspace gets the keyboard, but not if it opened behind
+                // a full-screen app: that would end the full screen.
+                if pid != self.front && let Some(f) = self.world.focused() && fresh.contains(&f) && ffi::server_window(f).is_some_and(|w| !w.on_screen) {
+                    self.say(|| format!("{f} opened out of sight; the keyboard stays"));
+                    self.keyboard = Some(f);
+                }
                 if pid == self.front && focused.is_some_and(|f| fresh.contains(&f) || self.starting.is_some()) {
                     self.native_focus(focused);
                 }
@@ -441,6 +453,8 @@ impl App {
                 self.touch(true);
             }
             Event::ScreensChanged => self.rescreen = Some(now + Duration::from_millis(250)),
+            // Apps only list the windows of the Space that is showing.
+            Event::SpaceChanged => self.workers.values().for_each(|w| w.send(Req::Sync)),
             Event::Woke => {
                 self.rescreen = Some(now + Duration::from_millis(500));
                 self.reapply = Some(now + Duration::from_secs(2));

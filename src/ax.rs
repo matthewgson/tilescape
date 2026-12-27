@@ -62,6 +62,7 @@ impl Drop for Worker {
 #[derive(Default)]
 struct Seen {
     windows: Cell<bool>,
+    created: RefCell<Vec<Element>>,
     focus: Cell<bool>,
     moved: RefCell<Vec<Wid>>,
 }
@@ -79,6 +80,9 @@ extern "C" fn observed(_: Id, element: Id, notification: Id, refcon: Id) {
     } else if is(name!("AXFocusedWindowChanged")) {
         seen.focus.set(true);
     } else {
+        if is(name!("AXWindowCreated")) {
+            seen.created.borrow_mut().extend(Cf::keep(element).map(Element));
+        }
         seen.windows.set(true);
     }
 }
@@ -98,6 +102,8 @@ struct State {
     observer: Option<Observer>,
     seen: Box<Seen>,
     wins: HashMap<Wid, Known>,
+    /// Windows the app announced but does not list, and since when.
+    unlisted: Vec<(Element, Instant)>,
     sent: Option<Vec<Report>>,
     /// When to look at the windows again unprompted, and how long to wait after a failure.
     again: Option<Instant>,
@@ -118,6 +124,7 @@ impl State {
             observer: None,
             seen: Box::default(),
             wins: HashMap::new(),
+            unlisted: vec![],
             sent: None,
             again: None,
             backoff: Duration::from_millis(50),
@@ -211,7 +218,7 @@ impl State {
     /// Read the app's windows and report them if anything changed.
     fn sync(&mut self) {
         let list = if self.observe() { self.app.get(name!("AXWindows")) } else { Err(ffi::AX_CANNOT_COMPLETE) };
-        let list = match list {
+        let mut list: Vec<Element> = match list {
             Ok(l) => ffi::items(&l).into_iter().filter_map(Cf::keep).map(Element).collect(),
             Err(e) if e == ffi::AX_CANNOT_COMPLETE => {
                 if self.sent.is_none() {
@@ -224,6 +231,20 @@ impl State {
         };
         self.backoff = Duration::from_millis(50);
         let now = Instant::now();
+        // Apps leave out windows on a Space that is not showing, as when one opens on the desktop
+        // while another app fills the screen. Those are known from their announcement only.
+        self.unlisted.extend(self.seen.created.take().into_iter().map(|e| (e, now)));
+        self.unlisted.retain(|(e, since)| {
+            let Some(id) = e.window_id().filter(|id| !self.wins.contains_key(id)) else { return false };
+            let away = ffi::has_space(id) && ffi::server_window(id).is_some_and(|w| !w.on_screen);
+            if away {
+                list.push(Element(e.0.clone()));
+            }
+            !away && now.duration_since(*since) < SETTLING
+        });
+        if !self.unlisted.is_empty() {
+            self.again = Some(now + Duration::from_millis(150));
+        }
         let mut listed = vec![];
         for el in list {
             let Some(id) = el.window_id() else { continue };

@@ -6,6 +6,7 @@
 #   scripts/sandbox.sh tilescape ARGS...                send a command, e.g. `tilescape move right`
 #   scripts/sandbox.sh film DIR FRAMES ARGS...     the same, photographed frame by frame into DIR
 #   scripts/sandbox.sh more | fewer                open one more window, close the newest
+#   scripts/sandbox.sh full                        the first window goes full screen the macOS way, or comes back
 #   scripts/sandbox.sh log                         show the trace
 #   scripts/sandbox.sh stop
 #
@@ -51,7 +52,8 @@ case ${1:-} in
   film) shift; target/release/examples/film "$@" ;;
   more) kill -USR1 "$(cat "$TILESCAPE_DIR/windows.pid")" ;;
   fewer) kill -USR2 "$(cat "$TILESCAPE_DIR/windows.pid")" ;;
+  full) kill -WINCH "$(cat "$TILESCAPE_DIR/windows.pid")" ;;
   log) cat "$TILESCAPE_DIR/log" ;;
   stop) halt tilescape release/tilescape; halt windows TilescapeWindows ;;
-  *) sed -n '2,16p' "$0"; exit 1 ;;
+  *) sed -n '2,17p' "$0"; exit 1 ;;
 esac
