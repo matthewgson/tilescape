@@ -414,7 +414,7 @@ impl App {
                 self.touch(true);
                 // The first window of an empty workspace gets the keyboard, but not if it opened behind
                 // a full-screen app: that would end the full screen.
-                if pid != self.front && let Some(f) = self.world.focused() && fresh.contains(&f) && ffi::server_window(f).is_some_and(|w| !w.on_screen) {
+                if pid != self.front && let Some(f) = self.world.typing_in() && fresh.contains(&f) && ffi::server_window(f).is_some_and(|w| !w.on_screen) {
                     self.say(|| format!("{f} opened out of sight; the keyboard stays"));
                     self.keyboard = Some(f);
                 }
@@ -466,12 +466,12 @@ impl App {
     fn native_focus(&mut self, wid: Option<Wid>) {
         let Some(wid) = wid.filter(|_| !self.hands_off) else { return };
         // Whether the window we think has the keyboard is really still there.
-        let alive = self.world.focused().is_none_or(|f| self.sent.get(&f).is_none_or(|s| s.parked) || ffi::server_window(f).is_some_and(|s| s.on_screen));
+        let alive = self.world.typing_in().is_none_or(|f| self.sent.get(&f).is_none_or(|s| s.parked) || ffi::server_window(f).is_some_and(|s| s.on_screen));
         let v = self.world.native_focus(wid, alive, Instant::now());
         self.say(|| format!("macOS focused {wid}: {v:?}"));
         match v {
             Verdict::Ignore => {
-                if self.world.focused() == Some(wid) {
+                if self.world.typing_in() == Some(wid) {
                     self.keyboard = Some(wid);
                 }
             }
@@ -637,7 +637,7 @@ impl App {
             }
         }
         // Another app, such as a launcher, may have taken the keyboard since.
-        let away = self.world.focused().is_some_and(|w| self.world.wins[&w].pid != self.front);
+        let away = self.world.typing_in().is_some_and(|w| self.world.wins[&w].pid != self.front);
         if away && c.moves_focus() {
             self.keyboard = None;
         }
@@ -869,8 +869,11 @@ impl App {
 
     /// Give the keyboard to the window the world considers focused, if it does not have it.
     fn sync_keyboard(&mut self) {
-        let want = self.world.focused();
-        if want == self.keyboard || self.hands_off {
+        let want = self.world.typing_in();
+        if self.hands_off {
+            return self.say(|| format!("the keyboard belongs to {want:?}"));
+        }
+        if want == self.keyboard {
             return;
         }
         if want.is_some_and(|w| ffi::server_window(w).is_none()) {

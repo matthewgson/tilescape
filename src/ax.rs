@@ -93,6 +93,8 @@ struct Known {
     kind: Option<Kind>,
     report: Report,
     born: Instant,
+    /// Since when it is on its way into or out of full screen.
+    changing: Option<Instant>,
 }
 
 struct State {
@@ -253,14 +255,22 @@ impl State {
             if !known {
                 self.subscribe(&el);
                 let report = Report { id, kind: Kind::Tile, title: String::new(), frame: Rect::default(), minimized: false, native_full: false };
-                self.wins.insert(id, Known { el, kind: None, report, born: now });
+                self.wins.insert(id, Known { el, kind: None, report, born: now, changing: None });
             }
             self.read(id, now);
         }
         // Accessibility leaves out windows on other Spaces and of hidden apps, so a missing
-        // window is gone only if the window server agrees.
-        self.wins.retain(|id, k| listed.contains(id) || (k.el.window_id().is_some() && (k.report.minimized || ffi::has_space(*id))));
-        if self.wins.values().any(|k| now.duration_since(k.born) < SETTLING) {
+        // window is gone only if the window server agrees. On its way into or out of full screen
+        // a window is on no Space at all, for about half a second.
+        self.wins.retain(|id, k| {
+            if listed.contains(id) || k.el.window_id().is_some() && (k.report.minimized || ffi::has_space(*id)) {
+                k.changing = None;
+                return true;
+            }
+            k.report.native_full |= k.el.get(name!("AXFullScreen")).ok().and_then(|v| boolean(v.id())) == Some(true);
+            k.report.native_full && k.el.window_id().is_some() && now.duration_since(*k.changing.get_or_insert(now)) < SETTLING
+        });
+        if self.wins.values().any(|k| k.changing.is_some() || now.duration_since(k.born) < SETTLING) {
             self.again = Some(now + Duration::from_millis(150));
         }
 
@@ -450,7 +460,7 @@ const NO_BUTTON_NEEDED: &[&str] = &[
 /// Tile it, float it, or leave it alone.
 fn classify(t: &Traits) -> Option<Kind> {
     if std::env::var_os("TILESCAPE_ONLY_PIDS").is_some() {
-        return (t.layer == 0).then_some(Kind::Tile); // Test windows are plain on purpose; see scripts/sandbox.sh.
+        return (t.layer == 0 && t.subrole == "AXStandardWindow").then_some(Kind::Tile); // Test windows are plain on purpose; see scripts/sandbox.sh.
     }
     let standard = t.subrole == "AXStandardWindow";
     // Tooltips, menus, the pill shown while sharing a window, Ghostty's drop-down terminal.

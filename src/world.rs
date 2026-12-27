@@ -226,6 +226,13 @@ impl World {
     pub fn focused(&self) -> Option<Wid> {
         self.recent_in(&self.focus_ws)
     }
+    /// The window that should have the keyboard. Commands pass over a window in macOS's own full screen,
+    /// which is on a Space of its own, but the user types in it until they go elsewhere.
+    pub fn typing_in(&self) -> Option<Wid> {
+        let full = |id: &Wid| self.wins.get(id).is_some_and(|w| w.native_full && w.ws == self.focus_ws && !self.apps.get(&w.pid).is_some_and(|a| a.hidden));
+        let recent = self.ws(&self.focus_ws).and_then(|w| w.recent).filter(full);
+        recent.or_else(|| self.focused()).or_else(|| self.wins.keys().copied().filter(full).min())
+    }
     pub fn recent_in(&self, ws: &str) -> Option<Wid> {
         let ws = self.ws(ws)?;
         ws.recent.filter(|w| self.on_desk(*w)).or_else(|| ws.tree.recent()).or_else(|| ws.floats.iter().rev().copied().find(|w| self.on_desk(*w)))
@@ -575,7 +582,7 @@ impl World {
         let Some(win) = self.wins.get(&wid) else { return Verdict::Ignore };
         let ws = win.ws.clone();
         let uninvited = self.sent_off.iter().any(|s| s.0 == wid && now.duration_since(s.1) < SETTLE);
-        if self.focused() == Some(wid) && self.focus_ws == ws {
+        if self.typing_in() == Some(wid) && self.focus_ws == ws {
             self.asked.clear();
             return Verdict::Ignore;
         }
@@ -1266,6 +1273,43 @@ mod tests {
         w.set_monitors(vec![big()]);
         w.set_monitors(vec![big(), laptop()]);
         assert_eq!((w.active_on(1), w.active_on(2), w.focused_ws()), ("1", "3", "3"));
+    }
+
+    #[test]
+    fn a_window_in_native_full_screen_keeps_the_keyboard() {
+        let mut w = world();
+        let t = Instant::now();
+        let full = |id| Report { native_full: true, ..rep(id, Kind::Tile) };
+        // Alone on its workspace.
+        open(&mut w, 10, &[1]);
+        assert_eq!(w.native_focus(1, true, t), Verdict::Ignore);
+        w.sync_app(10, &[full(1)], t);
+        assert_eq!((w.focused(), w.typing_in()), (None, Some(1)));
+        // Next to another, which must not get the keyboard: that would end the full screen.
+        w.sync_app(10, &[rep(1, Kind::Tile)], t);
+        open(&mut w, 11, &[2]);
+        run(&mut w, "focus --window-id 1");
+        w.sync_app(10, &[full(1)], t);
+        assert_eq!((w.focused(), w.typing_in()), (Some(2), Some(1)));
+        // A window that opens behind it changes nothing.
+        w.sync_app(12, &[rep(3, Kind::Tile)], t);
+        assert_eq!(w.typing_in(), Some(1));
+        // The user goes to the other one, and back.
+        assert_eq!(w.native_focus(2, true, t), Verdict::Accepted);
+        assert_eq!(w.typing_in(), Some(2));
+        assert_eq!(w.native_focus(1, true, t), Verdict::Accepted);
+        assert_eq!(w.typing_in(), Some(1));
+        // To another workspace, and back to the window that fills the screen.
+        run(&mut w, "workspace 2");
+        assert_eq!(w.typing_in(), None);
+        run(&mut w, "workspace 1");
+        assert_eq!(w.typing_in(), Some(1));
+        // Out of full screen, it is an ordinary window again.
+        w.sync_app(10, &[rep(1, Kind::Tile)], t);
+        assert_eq!((w.focused(), w.typing_in()), (Some(1), Some(1)));
+        w.sync_app(10, &[full(1)], t);
+        w.apps.insert(10, App { name: String::new(), bundle: String::new(), hidden: true });
+        assert_eq!(w.typing_in(), Some(2), "its app was hidden");
     }
 
     #[test]
