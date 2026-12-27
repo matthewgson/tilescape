@@ -155,7 +155,7 @@ mod tests {
         answer(w, &args).expect("a question").unwrap_or_else(|e| format!("error: {e}"))
     }
 
-    /// The questions that the SketchyBar scripts ask.
+    /// The questions that status bar scripts ask.
     #[test]
     fn answers_like_aerospace() {
         let f = Rect::new(0.0, 0.0, 1000.0, 800.0);

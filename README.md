@@ -137,7 +137,7 @@ Measured on an M2 Max with 3 to 5 translucent test windows on the built-in displ
 
 ## Development
 
-`cargo test` checks the logic. `scripts/sandbox.sh start 3` runs Tilescape on three throwaway windows, without touching yours and next to another window manager. `scripts/demo.sh` records the picture above. [CLAUDE.md](CLAUDE.md) has a map of the code and what was learned about macOS on the way.
+`cargo test` checks the logic. `scripts/sandbox.sh start 3` runs Tilescape on three throwaway windows, without touching yours and next to another window manager. `scripts/demo.sh` records the picture above.
 
 ## Thanks
 

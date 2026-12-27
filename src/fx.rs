@@ -22,7 +22,7 @@ use crate::world::{Monitor, Shown};
 use std::collections::{HashMap, HashSet};
 use std::time::{Duration, Instant};
 
-/// Above ordinary windows (0), below floating panels (3), SketchyBar, the Dock and menus.
+/// Above ordinary windows (0), below floating panels (3), status bars, the Dock and menus.
 const LEVEL: i64 = 2;
 /// Longest wait for a slow app before animating without it.
 const PATIENCE: Duration = Duration::from_millis(60);

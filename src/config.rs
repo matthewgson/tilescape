@@ -471,7 +471,7 @@ mod tests {
         assert_eq!(c.warnings.len(), 4, "{:?}", c.warnings);
     }
 
-    /// Run by hand against the real file: `TILESCAPE_CHECK=~/.aerospace.toml cargo test real_config`.
+    /// Run by hand against the real file: `TILESCAPE_CHECK=~/.config/tilescape/tilescape.toml cargo test real_config`.
     #[test]
     fn real_config() {
         let Some(p) = std::env::var_os("TILESCAPE_CHECK") else { return };
