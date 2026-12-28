@@ -113,6 +113,7 @@ pub struct App {
     fx: Fx,
     keys: Keys,
     workers: HashMap<i32, Worker>,
+    exits: ffi::Exits,
     timer: ffi::Timer,
     sent: HashMap<Wid, Sent>,
     seq: u64,
@@ -283,6 +284,7 @@ impl App {
             fx,
             keys: Keys::new(),
             workers: HashMap::new(),
+            exits: ffi::Exits::new(|pid| post(Event::AppGone(pid))),
             timer: ffi::Timer::new(timer),
             sent: HashMap::new(),
             seq: 0,
@@ -333,7 +335,7 @@ impl App {
             Some(l) => l.split(',').any(|p| p == pid.to_string()),
             None => msg!(i64; app, c"activationPolicy") == 0,
         };
-        if pid <= 0 || pid == std::process::id() as i32 || !wanted || self.workers.contains_key(&pid) {
+        if pid <= 0 || pid == std::process::id() as i32 || !wanted || self.workers.contains_key(&pid) || !self.exits.watch(pid) {
             return;
         }
         let info = world::App {

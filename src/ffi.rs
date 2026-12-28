@@ -246,6 +246,54 @@ impl Timer {
     }
 }
 
+// --- Processes ------------------------------------------------------------------------------
+
+#[repr(C)]
+struct KEvent {
+    ident: usize,
+    filter: i16,
+    flags: u16,
+    fflags: u32,
+    data: isize,
+    udata: Id,
+}
+
+unsafe extern "C" {
+    fn kqueue() -> i32;
+    fn kevent(kq: i32, changes: *const KEvent, n: i32, events: *mut KEvent, room: i32, timeout: *const c_void) -> i32;
+}
+
+/// Tells when programs end. The kernel always knows; `NSWorkspace` says nothing about a program that
+/// is not an ordinary app at that moment, and FaceTime is one that slips through.
+pub struct Exits(i32);
+
+impl Exits {
+    /// `gone` gets the process number, on a thread of its own.
+    pub fn new(gone: impl Fn(i32) + Send + 'static) -> Exits {
+        let kq = unsafe { kqueue() };
+        let wait = move || {
+            let mut e = KEvent { ident: 0, filter: 0, flags: 0, fflags: 0, data: 0, udata: NIL };
+            loop {
+                match unsafe { kevent(kq, std::ptr::null(), 0, &mut e, 1, std::ptr::null()) } {
+                    1 => gone(e.ident as i32),
+                    -1 if std::io::Error::last_os_error().kind() == std::io::ErrorKind::Interrupted => {}
+                    _ => return,
+                }
+            }
+        };
+        std::thread::Builder::new().name("exits".into()).stack_size(64 << 10).spawn(wait).expect("a thread");
+        Exits(kq)
+    }
+    /// False if the program has already ended.
+    pub fn watch(&self, pid: i32) -> bool {
+        const NO_SUCH_PROCESS: i32 = 3;
+        // Its exit (EVFILT_PROC, NOTE_EXIT), once (EV_ADD | EV_ONESHOT).
+        let e = KEvent { ident: pid as usize, filter: -5, flags: 0x11, fflags: 1 << 31, data: 0, udata: NIL };
+        let r = unsafe { kevent(self.0, &e, 1, null_mut(), 0, std::ptr::null()) };
+        r != -1 || std::io::Error::last_os_error().raw_os_error() != Some(NO_SUCH_PROCESS)
+    }
+}
+
 // --- Objective-C ----------------------------------------------------------------------------
 
 pub fn class(n: &CStr) -> Id {
@@ -648,6 +696,21 @@ mod tests {
         let w = all.iter().find(|w| w.layer == 0 && w.frame.w > 50.0).expect("some ordinary window");
         assert!(window_bounds(w.id).is_some_and(|b| b.near(&w.frame, 1.0)));
         assert!(server_window(u32::MAX - 1).is_none());
+    }
+
+    #[test]
+    fn hears_of_every_exit() {
+        let (tx, rx) = mpsc::channel();
+        let exits = Exits::new(move |pid| tx.send(pid).unwrap());
+        let mut all: Vec<_> = (0..3).map(|_| std::process::Command::new("/bin/sleep").arg("60").spawn().unwrap()).collect();
+        assert!(all.iter().all(|c| exits.watch(c.id() as i32)));
+        assert!(rx.recv_timeout(Duration::from_millis(50)).is_err(), "all are running");
+        for c in all.iter_mut().rev() {
+            c.kill().unwrap();
+            assert_eq!(rx.recv_timeout(Duration::from_secs(5)), Ok(c.id() as i32));
+            c.wait().unwrap();
+            assert!(!exits.watch(c.id() as i32), "too late to watch it");
+        }
     }
 
     #[test]
