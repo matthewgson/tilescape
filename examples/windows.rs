@@ -1,10 +1,11 @@
-//! Test windows: `cargo run --example windows -- COUNT [MIN_WIDTH] [glass|demo]`. Colored, numbered,
+//! Test windows: `cargo run --example windows -- COUNT [MIN_WIDTH] [glass|demo|widget]`. Colored, numbered,
 //! on the built-in display if there is one. They never take the keyboard, and they carry no close
 //! button, which makes AeroSpace treat them as popups and leave them alone. One line per window number.
 //! With `glass`, every other window is translucent and blurs what is behind it. With `demo`, they
 //! show made-up programs over a landscape, for recordings (scripts/demo.sh). With `busy`, the app
 //! answers nobody for 150 ms after opening a window, as real ones do. With `behind`, every fourth
-//! window opens behind the others.
+//! window opens behind the others. With `widget`, there is a small window on the desktop, like macOS's
+//! widgets.
 //! `SIGUSR1` opens one more, `SIGUSR2` closes the newest, and `SIGWINCH` puts the first on a
 //! full-screen Space or takes it back. Drive Tilescape on them with scripts/sandbox.sh.
 #![allow(dead_code)]
@@ -95,6 +96,18 @@ fn open(min_width: f64) {
     let _ = std::io::stdout().flush();
 }
 
+/// A light square where macOS keeps its desktop widgets: above the icons, far below ordinary windows.
+fn widget() {
+    let area = screen();
+    let w = msg!(Id; class(c"NSWindow"), c"alloc");
+    let r = Rect::new(area.x + 100.0, area.y + area.h - 400.0, 260.0, 260.0);
+    let w = msg!(Id; w, c"initWithContentRect:styleMask:backing:defer:", Rect = r, u64 = 0, u64 = 2, bool = false);
+    msg!((); w, c"setReleasedWhenClosed:", bool = false);
+    msg!((); w, c"setBackgroundColor:", Id = msg!(Id; class(c"NSColor"), c"whiteColor"));
+    msg!((); w, c"setLevel:", i64 = -2_147_483_601);
+    msg!((); w, c"orderFrontRegardless");
+}
+
 /// While another app fills the screen, macOS opens windows of ordinary apps on the desktop behind it,
 /// but those of background apps, as this one, in front. So go where the first window is.
 unsafe fn join_first(w: Id) {
@@ -154,6 +167,9 @@ fn main() {
         scene::Caption::new(screen())
     });
     (0..count as usize).for_each(|_| open(min));
+    if has("widget") {
+        widget();
+    }
     loop {
         ffi::pooled(|| {
             let until = msg!(Id; class(c"NSDate"), c"dateWithTimeIntervalSinceNow:", f64 = 0.02);

@@ -575,7 +575,7 @@ struct Scene {
     lifting: bool,
 }
 
-/// The wallpaper and desktop icons.
+/// The desktop: wallpaper, icons and widgets.
 struct Backdrop {
     ids: Vec<u32>,
     picture: Cf,
@@ -915,7 +915,8 @@ impl Stage {
         if self.scene.is_some() {
             return true;
         }
-        if self.backdrop.is_none() {
+        // After a pause, widgets may have changed.
+        if self.backdrop.as_ref().is_none_or(|b| b.taken.elapsed() > Duration::from_secs(60)) {
             self.photograph_backdrop();
         }
         let Some(shots) = self.shoot(shown, screens) else { return false };
@@ -999,9 +1000,12 @@ impl Stage {
 
     fn photograph_backdrop(&mut self) {
         let f = self.mon.frame;
-        // Far below ordinary windows, exactly monitor-sized.
-        let ids: Vec<u32> = ffi::on_screen_windows().iter().filter(|w| w.layer < -1000 && w.frame.near(&f, 1.0)).map(|w| w.id).collect();
-        let picture = if ids.is_empty() { None } else { ffi::capture(&ids) };
+        // Everything on this monitor that is far below ordinary windows. The wallpaper fills it, so the
+        // picture is as large as the monitor.
+        let mut desk = ffi::on_screen_windows();
+        desk.retain(|w| w.layer < -1000 && w.frame.union(&f).near(&f, 1.0));
+        let ids: Vec<u32> = desk.iter().map(|w| w.id).collect();
+        let picture = if desk.iter().any(|w| w.frame.near(&f, 1.0)) { ffi::capture(&ids) } else { None };
         self.backdrop = picture.map(|picture| Backdrop { ids, picture, taken: Instant::now() });
     }
 
@@ -1161,7 +1165,7 @@ impl Stage {
             }
             self.scene = Some(sc); // So that it goes in the same step as everything else.
             self.clear();
-            // Off the critical path: keep the wallpaper picture reasonably current.
+            // Off the critical path: keep the picture of the desktop reasonably current.
             if self.backdrop.as_ref().is_none_or(|b| b.taken.elapsed() > Duration::from_secs(30)) {
                 self.photograph_backdrop();
             }

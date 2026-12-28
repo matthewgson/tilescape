@@ -2,7 +2,7 @@
 # Try Tilescape on throwaway windows without touching anything else: it manages only those windows, on
 # the built-in display, with no hot keys and no focus changes. Safe while your own Tilescape is running.
 #
-#   scripts/sandbox.sh start [COUNT] [MIN_WIDTH] [glass|demo|busy|behind]...   open COUNT windows and run Tilescape on them
+#   scripts/sandbox.sh start [COUNT] [MIN_WIDTH] [glass|demo|busy|behind|widget]...   open COUNT windows and run Tilescape on them
 #   scripts/sandbox.sh tilescape ARGS...                send a command, e.g. `tilescape move right`
 #   scripts/sandbox.sh film DIR FRAMES ARGS...     the same, photographed frame by frame into DIR
 #   scripts/sandbox.sh more | fewer                open one more window, close the newest
