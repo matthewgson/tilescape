@@ -598,7 +598,7 @@ impl App {
                 Effect::Close(w) => {
                     let of = self.shown.iter().find(|(_, (_, list))| list.iter().any(|s| s.wid == w));
                     if let Some((mon, (ws, list))) = of {
-                        self.fx.hold(*mon, (ws.clone(), self.world.order(ws)), list);
+                        self.fx.hold(*mon, (ws.clone(), self.world.spot(ws)), list);
                     }
                     self.send(w, Req::Close(w));
                 }
@@ -789,8 +789,8 @@ impl App {
                 before,
                 after,
                 focus: self.world.focused(),
-                from: (from.clone(), self.world.order(&from)),
-                to: (to.clone(), self.world.order(&to)),
+                from: (from.clone(), self.world.spot(&from)),
+                to: (to.clone(), self.world.spot(&to)),
             };
             if c.from != c.to {
                 motions.insert(m, None);

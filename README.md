@@ -66,9 +66,11 @@ Modeled on Hyprland's. Names, styles, curves and spring values are the same; onl
 | `windows` | Moving and resizing. A spring by default, so changing direction midway looks natural. |
 | `open`, `close` | `popin 87%`, `slide` or `gnomed`. A new window that you can already see does not enter this way: it glides to its tile from where its app put it, like any move. |
 | `fade` | How fast windows that open or close appear and vanish |
-| `workspaces` | `slide`, `slidevert`, `fade`, `slidefade 20%`, `slidefadevert 20%` |
+| `workspaces` | `slidekeys` follows the keyboard (see below). Hyprland's own: `slide`, `slidevert`, `fade`, `slidefade 20%`, `slidefadevert 20%`; also `slidefadekeys 20%`. |
 | `border`, `borderangle` | Border colors fade to the focused window and the gradient turns, `once` or in a `loop` |
 | `dim` (in `[border]`) | Darkens windows without the focus |
+
+Workspaces lie next to each other the way their keys do, and the view goes in a straight line from one to the other: down from 1 to Q, right from Q to R, diagonally from Q to S. It is always one screen, however far apart the keys are. A workspace's key is the one you bound to `workspace NAME`, or else the one it is named after. Without either, later workspaces are on the right, as with `slide`.
 
 Springs are `'spring'` (default), `'easy'` (Hyprland's default) or your own `{ stiffness = 600, damping = 39 }`. Three looks to start from; take one:
 
@@ -83,7 +85,7 @@ workspaces = { ms = 194, curve = 'almostLinear', style = 'fade' }
 ```toml
 # Calm: short distances and fades
 [animations]
-workspaces = { curve = 'spring', style = 'slidefade 15%' }
+workspaces = { curve = 'spring', style = 'slidefadekeys 15%' }
 borderangle = { style = 'off' }
 ```
 
@@ -91,7 +93,7 @@ borderangle = { style = 'off' }
 # Playful: more bounce
 [animations]
 windows = { curve = { stiffness = 420, damping = 24 } }
-workspaces = { curve = { stiffness = 420, damping = 28 }, style = 'slide' }
+workspaces = { curve = { stiffness = 420, damping = 28 } }
 ```
 
 `close` shows only for windows closed with Tilescape's `close` command. After Cmd-W the window is gone before anyone can photograph it, so its border shrinks away and the neighbors move in.

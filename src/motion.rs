@@ -1,6 +1,6 @@
 //! Curves and styles of animations. Pure math; Core Animation plays the same curves on the GPU.
 
-use crate::geom::{Dir, Rect};
+use crate::geom::{Dir, Point, Rect};
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Curve {
@@ -105,13 +105,50 @@ impl Entry {
     }
 }
 
+/// Where a workspace is.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Spot {
+    /// In the order of workspaces.
+    pub order: usize,
+    /// On the keyboard: the column and row of its key.
+    pub key: Option<Point>,
+}
+
+/// Which way the view moves from one workspace to another.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Way {
+    /// Later workspaces are on the right.
+    Across,
+    /// Later workspaces are below.
+    Down,
+    /// As the finger does, in a straight line from key to key.
+    Keys,
+}
+
 /// How one workspace replaces another.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Switch {
-    pub vertical: bool,
+    pub way: Way,
     pub fade: bool,
     /// How far they move, in screens.
     pub travel: f64,
+}
+
+impl Switch {
+    /// Where the next workspace is, seen from the one before: always one screen away, however far
+    /// apart the keys are, so that every switch is as quick as any other.
+    pub fn step(&self, from: Spot, to: Spot) -> Point {
+        let next = if to.order > from.order { 1.0 } else { -1.0 };
+        match (self.way, from.key, to.key) {
+            (Way::Down, ..) => Point { x: 0.0, y: next },
+            (Way::Keys, Some(a), Some(b)) if a != b => {
+                let (x, y) = (b.x - a.x, b.y - a.y);
+                let far = x.abs().max(y.abs());
+                Point { x: x / far, y: y / far }
+            }
+            _ => Point { x: next, y: 0.0 },
+        }
+    }
 }
 
 /// Whether the gradient of the focused border turns.
@@ -183,6 +220,23 @@ mod tests {
         assert!(m.secs < 0.45, "{}", m.secs);
         let b = Motion::bezier(0.24, [0.23, 1.0, 0.32, 1.0]);
         assert!(b.lands(850.0) < 0.21 && Motion::bezier(0.0, [0.0; 4]).lands(100.0) == 0.0);
+    }
+
+    #[test]
+    fn workspaces_lie_like_their_keys() {
+        let spot = |order, x, y| Spot { order, key: Some(Point { x, y }) };
+        let (one, q, r, v) = (spot(0, 1.0, 0.0), spot(25, 1.0, 1.0), spot(26, 4.0, 1.0), spot(30, 4.0, 3.0));
+        let keys = Switch { way: Way::Keys, fade: false, travel: 1.0 };
+        let step = |a, b| (keys.step(a, b).x, keys.step(a, b).y);
+        assert_eq!((step(one, q), step(q, one)), ((0.0, 1.0), (0.0, -1.0)), "up and down");
+        assert_eq!((step(q, r), step(r, q)), ((1.0, 0.0), (-1.0, 0.0)), "across, one screen for three keys");
+        assert_eq!((step(one, v), step(v, one)), ((1.0, 1.0), (-1.0, -1.0)), "from corner to corner");
+        assert_eq!(step(q, v), (1.0, 2.0 / 3.0));
+        // Without a key, or with the same one, the order decides.
+        let web = Spot { order: 40, key: None };
+        assert_eq!((step(q, web), step(web, q), step(q, Spot { order: 2, ..q })), ((1.0, 0.0), (-1.0, 0.0), (-1.0, 0.0)));
+        assert_eq!(Switch { way: Way::Across, ..keys }.step(one, q), Point { x: 1.0, y: 0.0 });
+        assert_eq!(Switch { way: Way::Down, ..keys }.step(r, q), Point { x: 0.0, y: -1.0 });
     }
 
     #[test]

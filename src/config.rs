@@ -1,8 +1,8 @@
 //! Settings: AeroSpace's config format plus `[tilescape]`, `[animations]` and `[border]`.
 
-use crate::command::{self, Command};
-use crate::geom::{Axis, Dir, Rect};
-use crate::motion::{Curve, Entry, Motion, Switch, Turn};
+use crate::command::{self, Command, WsRef};
+use crate::geom::{Axis, Dir, Point, Rect};
+use crate::motion::{Curve, Entry, Motion, Switch, Turn, Way};
 use crate::toml::{self, Table, Value};
 use crate::tree::{Insert, Layout};
 use crate::world::Monitor;
@@ -96,6 +96,13 @@ impl Config {
     }
     pub fn bindings(&self, mode: &str) -> &[Binding] {
         self.modes.iter().find(|m| m.0 == mode).map_or(&[], |m| &m.1)
+    }
+
+    /// Where the key of a workspace is: the one that switches to it, else the one it is named after.
+    pub fn key_of(&self, ws: &str) -> Option<Point> {
+        let goes = |c: &Command| matches!(c, Command::Workspace { to: WsRef::Name(n), .. } if n == ws);
+        let bound = self.bindings("main").iter().chain(self.modes.iter().flat_map(|m| &m.1)).find(|b| b.run.iter().any(goes)).map(|b| b.key);
+        key_place(bound.or_else(|| Some(hotkey(&ws.to_lowercase()).ok()?.1))?)
     }
 }
 
@@ -381,15 +388,29 @@ fn entry(s: &str) -> Option<Entry> {
 
 fn switch(s: &str) -> Option<Switch> {
     let (name, travel) = percent(s)?;
-    let (vertical, fade, travel) = match name {
-        "slide" if travel == 1.0 => (false, false, 1.0),
-        "slidevert" if travel == 1.0 => (true, false, 1.0),
-        "slidefade" => (false, true, travel),
-        "slidefadevert" => (true, true, travel),
-        "fade" => (false, true, 0.0),
+    let (way, fade, travel) = match name {
+        "slide" if travel == 1.0 => (Way::Across, false, 1.0),
+        "slidevert" if travel == 1.0 => (Way::Down, false, 1.0),
+        "slidekeys" if travel == 1.0 => (Way::Keys, false, 1.0),
+        "slidefade" => (Way::Across, true, travel),
+        "slidefadevert" => (Way::Down, true, travel),
+        "slidefadekeys" => (Way::Keys, true, travel),
+        "fade" => (Way::Across, true, 0.0),
         _ => return None,
     };
-    Some(Switch { vertical, fade, travel })
+    Some(Switch { way, fade, travel })
+}
+
+/// Column and row of a key in the main block of the keyboard, by its code. The rows are taken to be
+/// straight, not shifted as on a real keyboard: Q is right below 1, A below Q and Z below A.
+fn key_place(code: u32) -> Option<Point> {
+    const ROWS: [&[u32]; 4] = [
+        &[50, 18, 19, 20, 21, 23, 22, 26, 28, 25, 29, 27, 24],     // backtick 1 2 3 4 5 6 7 8 9 0 - =
+        &[48, 12, 13, 14, 15, 17, 16, 32, 34, 31, 35, 33, 30, 42], // tab q w e r t y u i o p [ ] \
+        &[57, 0, 1, 2, 3, 5, 4, 38, 40, 37, 41, 39, 36],           // caps lock a s d f g h j k l ; ' enter
+        &[56, 6, 7, 8, 9, 11, 45, 46, 43, 47, 44],                 // shift z x c v b n m , . /
+    ];
+    ROWS.iter().enumerate().find_map(|(y, row)| Some(Point { x: row.iter().position(|k| *k == code)? as f64, y: y as f64 }))
 }
 
 /// `alt-shift-h` to Carbon modifier flags and a virtual key code.
@@ -464,11 +485,27 @@ mod tests {
         assert_eq!(c.windows.curve, Curve::Spring { stiffness: 238.1191, damping: 24.21279333 });
         assert_eq!((c.open.0.curve, c.open.1), (Curve::Spring { stiffness: 100.0, damping: 9.0 }, Entry::Slide(Some(Dir::Left))));
         assert_eq!((c.close.0.secs, c.close.1), (0.15, Entry::Gnome));
-        assert_eq!(c.workspaces, (Motion::bezier(0.194, [0.5, 0.5, 0.75, 1.0]), Switch { vertical: false, fade: true, travel: 0.2 }));
+        assert_eq!(c.workspaces, (Motion::bezier(0.194, [0.5, 0.5, 0.75, 1.0]), Switch { way: Way::Across, fade: true, travel: 0.2 }));
         assert_eq!(c.angle.1, Turn::Loop);
         // Each of these is a mistake: no `ms` on a spring, no such style, no such side, no half a slide.
         let c = parse("[animations]\nwindows = { ms = 100 }\nopen = { style = 'popin 0%' }\nclose = { style = 'slide up' }\nworkspaces = { style = 'slide 50%' }").unwrap();
         assert_eq!(c.warnings.len(), 4, "{:?}", c.warnings);
+    }
+
+    #[test]
+    fn workspaces_know_their_keys() {
+        let c = parse("[mode.main.binding]\nalt-shift-w = 'move-node-to-workspace web'\nalt-c = 'workspace web'\nalt-1 = ['workspace 1', 'close']").unwrap();
+        let at = |ws: &str| c.key_of(ws).map(|p| (p.x, p.y));
+        assert_eq!((at("1"), at("web")), (Some((1.0, 0.0)), Some((3.0, 3.0))), "where their keys are");
+        assert_eq!((at("Q"), at("0"), at("P"), at("m")), (Some((1.0, 1.0)), Some((10.0, 0.0)), Some((10.0, 1.0)), Some((7.0, 3.0))), "named after a key");
+        assert_eq!((at("mail"), at("left"), at("")), (None, None, None));
+        // Every row in order, against the names.
+        for (y, row) in ["1234567890", "qwertyuiop", "asdfghjkl", "zxcvbnm"].iter().enumerate() {
+            for (x, k) in row.chars().enumerate() {
+                assert_eq!(at(&k.to_string()), Some((x as f64 + 1.0, y as f64)), "{k}");
+            }
+        }
+        assert_eq!(c.workspaces.1, Switch { way: Way::Keys, fade: false, travel: 1.0 }, "unless the file says otherwise");
     }
 
     /// Run by hand against the real file: `TILESCAPE_CHECK=~/.config/tilescape/tilescape.toml cargo test real_config`.

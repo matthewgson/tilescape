@@ -6,6 +6,7 @@
 use crate::command::{Command, MonRef, Word, WsRef};
 use crate::config::Config;
 use crate::geom::{Axis, Dir, Point, Rect};
+use crate::motion::Spot;
 use crate::tree::{Spacing, Tree, Wid};
 use std::collections::HashMap;
 use std::time::{Duration, Instant};
@@ -941,9 +942,9 @@ impl World {
         out
     }
 
-    /// A workspace's place among all of them.
-    pub fn order(&self, name: &str) -> usize {
-        self.wss.iter().position(|w| w.name == name).unwrap_or(0)
+    /// A workspace's place among all of them and on the keyboard.
+    pub fn spot(&self, name: &str) -> Spot {
+        Spot { order: self.wss.iter().position(|w| w.name == name).unwrap_or(0), key: self.cfg.key_of(name) }
     }
 
     /// macOS will not move a window fully off screen, so hidden windows sit in a bottom corner

@@ -16,7 +16,7 @@
 use crate::config::{Color, Config, Style};
 use crate::ffi::{self, Cf, Id, NIL, msg, name};
 use crate::geom::{Point, Rect};
-use crate::motion::{Curve, Motion, Turn};
+use crate::motion::{Curve, Motion, Spot, Turn};
 use crate::tree::Wid;
 use crate::world::{Monitor, Shown};
 use std::collections::{HashMap, HashSet};
@@ -396,9 +396,9 @@ struct Rings {
 }
 
 impl Rings {
-    fn new(strip: &Layer) -> Rings {
+    fn new(plane: &Layer) -> Rings {
         let layer = Layer::plane();
-        strip.add(&layer);
+        plane.add(&layer);
         Rings { layer, of: HashMap::new() }
     }
 }
@@ -529,10 +529,9 @@ impl Snap {
 /// One workspace on the stage.
 struct Group {
     ws: String,
-    /// The workspace's place in the order of workspaces.
-    at: usize,
-    /// Position on the strip, in screens.
-    slot: f64,
+    at: Spot,
+    /// Position on the plane, in screens.
+    slot: Point,
     layer: Layer,
     snaps: Vec<Snap>,
     /// Its borders, once it is on its way out.
@@ -550,13 +549,13 @@ impl Group {
 struct Scene {
     groups: Vec<Group>,
     /// The slot that the camera is on or moving to.
-    camera: f64,
+    camera: Point,
     /// Real windows that have not reached their frames yet.
     waiting: HashSet<Wid>,
     began: Instant,
     ends: Instant,
-    /// The workspace to bring in as soon as its windows are in place: name, order, windows.
-    incoming: Option<(String, usize, Vec<Shown>)>,
+    /// The workspace to bring in as soon as its windows are in place.
+    incoming: Option<(String, Spot, Vec<Shown>)>,
     /// Final frames, for taking sharp pictures once the apps have redrawn.
     after: Vec<Shown>,
     /// Uncovered windows that still need pictures of their own, and what was shown before.
@@ -588,11 +587,11 @@ struct Stage {
     window: Id,
     scene_layer: Layer,
     backdrop_layer: Layer,
-    /// Workspaces side by side.
-    strip: Layer,
+    /// Workspaces next to each other.
+    plane: Layer,
     /// Their borders, in the same places above everything.
     ring_layer: Layer,
-    ring_strip: Layer,
+    ring_plane: Layer,
     backdrop: Option<Backdrop>,
     rings: Rings,
     /// The window with the keyboard.
@@ -603,9 +602,9 @@ struct Stage {
 /// What is about to change on one monitor.
 pub struct Change {
     pub mon: u32,
-    /// The workspace shown until now and the next one, with their places in the order.
-    pub from: (String, usize),
-    pub to: (String, usize),
+    /// The workspace shown until now and the next one.
+    pub from: (String, Spot),
+    pub to: (String, Spot),
     pub before: Vec<Shown>,
     /// Bottom to top.
     pub after: Vec<Shown>,
@@ -685,7 +684,7 @@ impl Fx {
             }
             sc.incoming = Some((c.to.0, c.to.1, c.after));
             at_once(|| {
-                let next = Rings::new(&s.ring_strip);
+                let next = Rings::new(&s.ring_plane);
                 next.layer.hidden(true); // Until the new workspace comes in.
                 let old = std::mem::replace(&mut s.rings, next);
                 group.rings.get_or_insert(old);
@@ -760,7 +759,7 @@ impl Fx {
 
     /// A window is about to be asked to close. Show its picture until it has closed, so that it can
     /// leave gracefully: there is no picture of a window that is gone.
-    pub fn hold(&mut self, mon: u32, ws: (String, usize), shown: &[Shown]) {
+    pub fn hold(&mut self, mon: u32, ws: (String, Spot), shown: &[Shown]) {
         let Some(s) = self.stages.get_mut(&mon).filter(|_| self.snapshots) else { return };
         if s.open(&ws, shown, &mut self.dress, &self.screens) {
             flush();
@@ -859,16 +858,16 @@ impl Stage {
         msg!((); view, c"setLayer:", Id = root.id());
         msg!((); view, c"setWantsLayer:", bool = true);
         let s = at_once(|| {
-            let ring_strip = Layer::plane();
+            let ring_plane = Layer::plane();
             let s = Stage {
                 mon,
                 window: w,
                 scene_layer: Layer::new(),
                 backdrop_layer: Layer::new(),
-                strip: Layer::plane(),
-                rings: Rings::new(&ring_strip),
+                plane: Layer::plane(),
+                rings: Rings::new(&ring_plane),
                 ring_layer: Layer::new(),
-                ring_strip,
+                ring_plane,
                 backdrop: None,
                 focus: None,
                 scene: None,
@@ -877,9 +876,9 @@ impl Stage {
             msg!((); s.scene_layer.id(), c"setAllowsGroupOpacity:", bool = true);
             s.scene_layer.hidden(true);
             s.scene_layer.add(&s.backdrop_layer);
-            s.scene_layer.add(&s.strip);
+            s.scene_layer.add(&s.plane);
             root.add(&s.scene_layer);
-            s.ring_layer.add(&s.ring_strip);
+            s.ring_layer.add(&s.ring_plane);
             root.add(&s.ring_layer);
             s
         });
@@ -909,7 +908,7 @@ impl Stage {
     }
 
     /// Set up the stage: wallpaper and pictures of the windows as they are. `flush` to show it.
-    fn open(&mut self, ws: &(String, usize), shown: &[Shown], dress: &mut Dress, screens: &[Rect]) -> bool {
+    fn open(&mut self, ws: &(String, Spot), shown: &[Shown], dress: &mut Dress, screens: &[Rect]) -> bool {
         if self.scene.as_ref().is_some_and(|x| x.lifting) {
             self.clear();
         }
@@ -922,9 +921,9 @@ impl Stage {
         let Some(shots) = self.shoot(shown, screens) else { return false };
         let Some(b) = &self.backdrop else { return false };
         let now = Instant::now();
-        let mut group = Group { ws: ws.0.clone(), at: ws.1, slot: 0.0, layer: Layer::plane(), snaps: vec![], rings: None };
+        let mut group = Group { ws: ws.0.clone(), at: ws.1, slot: Point::default(), layer: Layer::plane(), snaps: vec![], rings: None };
         at_once(|| {
-            self.strip.add(&group.layer);
+            self.plane.add(&group.layer);
             fill(&mut group, shots, dress, self.focus);
             self.backdrop_layer.picture(&b.picture, Rect::new(0.0, 0.0, 1.0, 1.0));
             self.scene_layer.opacity(1.0);
@@ -932,7 +931,7 @@ impl Stage {
         });
         self.scene = Some(Scene {
             groups: vec![group],
-            camera: 0.0,
+            camera: Point::default(),
             waiting: HashSet::new(),
             began: now,
             ends: now,
@@ -1037,63 +1036,63 @@ impl Stage {
         at_once(|| {
             self.scene = None;
             self.scene_layer.hidden(true);
-            self.strip.still();
-            self.strip.place(Point::default());
+            self.plane.still();
+            self.plane.place(Point::default());
             // The same place in other words, so the borders can finish what they are doing.
-            self.ring_strip.place(Point::default());
+            self.ring_plane.place(Point::default());
             self.rings.layer.place(Point::default());
             self.rings.layer.hidden(false);
         });
     }
 
     /// Bring in the next workspace, which is in place under the stage.
-    fn slide(&mut self, sc: &mut Scene, (ws, at, after): (String, usize, Vec<Shown>), cfg: &Config, dress: &mut Dress, screens: &[Rect]) {
+    fn slide(&mut self, sc: &mut Scene, (ws, at, after): (String, Spot, Vec<Shown>), cfg: &Config, dress: &mut Dress, screens: &[Rect]) {
         let (motion, style) = cfg.workspaces;
         let shots = self.shoot(&after, screens).unwrap_or_default();
         trace(|| format!("slide starts {:?} after the command", sc.began.elapsed()));
-        // Later workspaces come from the right (or below), earlier ones from the left.
-        let step = if sc.groups.last().is_some_and(|g| at > g.at) { 1.0 } else { -1.0 };
-        sc.camera += step;
+        let step = style.step(sc.groups.last().expect("a scene has a group").at, at);
+        sc.camera = Point { x: sc.camera.x + step.x, y: sc.camera.y + step.y };
         let slot = sc.camera;
         let f = self.mon.frame;
-        let offset = |slots: f64| match slots * style.travel {
-            d if style.vertical => Point { x: 0.0, y: d * f.h },
-            d => Point { x: d * f.w, y: 0.0 },
-        };
+        let offset = |p: Point, k: f64| Point { x: p.x * k * style.travel * f.w, y: p.y * k * style.travel * f.h };
+        // How much of a screen lies between two slots.
+        let apart = |a: Point, b: Point| (a.x - b.x).abs().max((a.y - b.y).abs());
         at_once(|| {
             // Only now, with its new pictures ready, may the old ones of this workspace go.
-            let known = sc.groups.iter().position(|g| g.ws == ws && g.slot == slot).map(|i| sc.groups.remove(i));
-            sc.groups.retain(|g| g.ws != ws && g.slot != slot);
+            let known = sc.groups.iter().position(|g| g.ws == ws && apart(g.slot, slot) < 0.01).map(|i| sc.groups.remove(i));
+            sc.groups.retain(|g| g.ws != ws);
             let mut g = known.unwrap_or_else(|| {
                 let layer = Layer::plane();
-                layer.place(offset(slot));
+                layer.place(offset(slot, 1.0));
                 layer.opacity(if style.fade { 0.0 } else { 1.0 });
-                self.strip.add(&layer);
+                self.plane.add(&layer);
                 Group { ws, at, slot, layer, snaps: vec![], rings: None }
             });
             g.snaps.clear();
             g.rings = None;
             fill(&mut g, shots, dress, self.focus);
-            self.rings.layer.place(offset(slot));
+            self.rings.layer.place(offset(slot, 1.0));
             self.rings.layer.hidden(false);
-            for strip in [&self.strip, &self.ring_strip] {
-                strip.place(offset(-slot));
-                strip.displaced(offset(step), motion);
+            for plane in [&self.plane, &self.ring_plane] {
+                plane.place(offset(slot, -1.0));
+                plane.displaced(offset(step, 1.0), motion);
             }
-            if style.fade {
-                for o in &sc.groups {
-                    o.layer.fade(0.0, Some(motion));
-                    o.rings.iter().for_each(|r| r.layer.fade(0.0, Some(motion)));
+            // After a few quick turns, one that was left earlier may be in the way of the next.
+            for o in sc.groups.iter_mut().filter(|o| style.fade || apart(o.slot, slot) < 0.99) {
+                o.layer.fade(0.0, Some(motion));
+                if !style.fade {
+                    o.rings = None; // It would show through: borders are above all pictures.
                 }
-                self.rings.layer.opacity(g.layer.opacity_now());
-                g.layer.fade(1.0, Some(motion));
-                self.rings.layer.fade(1.0, Some(motion));
+                o.rings.iter().for_each(|r| r.layer.fade(0.0, Some(motion)));
             }
+            self.rings.layer.opacity(g.layer.opacity_now());
+            g.layer.fade(1.0, Some(motion));
+            self.rings.layer.fade(1.0, Some(motion));
             sc.groups.push(g);
         });
         flush();
-        let far = offset(1.0);
-        let lands = motion.lands(far.x + far.y).max(if style.fade { motion.lands(100.0) } else { 0.0 });
+        let far = offset(step, 1.0);
+        let lands = motion.lands(far.x.abs().max(far.y.abs())).max(if style.fade { motion.lands(100.0) } else { 0.0 });
         let now = Instant::now();
         sc.ends = now + Duration::from_secs_f64(lands);
         sc.fresh.clear();
@@ -1170,7 +1169,7 @@ impl Stage {
         }
         let settled = sc.waiting.is_empty();
         // Apps answer before the window server has moved their windows, so ask the server.
-        let ready = |i: &(String, usize, Vec<Shown>)| settled && in_place(&i.2) || now >= sc.began + PATIENCE;
+        let ready = |i: &(String, Spot, Vec<Shown>)| settled && in_place(&i.2) || now >= sc.began + PATIENCE;
         if let Some(next) = sc.incoming.take_if(|i| ready(i)) {
             self.slide(&mut sc, next, cfg, dress, screens);
         }

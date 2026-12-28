@@ -32,7 +32,9 @@ windows = { curve = 'spring' }                               # moving and resizi
 open = { curve = 'spring', style = 'popin 87%' }             # popin N% | slide [left|right|top|bottom] | gnomed
 close = { ms = 150, curve = 'linear', style = 'popin 87%' }  # the same styles
 fade = { ms = 170, curve = 'almostLinear' }                  # opacity of windows that open or close
-workspaces = { curve = 'spring', style = 'slide' }           # slide | slidevert | fade | slidefade N% | slidefadevert N%
+# 'slidekeys' follows the keyboard: from 1 to Q the view goes down, from Q to R to the right.
+#   slidekeys | slide | slidevert | fade | slidefadekeys N% | slidefade N% | slidefadevert N%
+workspaces = { curve = 'spring', style = 'slidekeys' }
 border = { ms = 250, curve = 'easeOutQuint' }                # colors, when the focus moves
 # The gradient turns once around the window that gets the focus. 'loop' never stops and costs some
 # CPU all the time; give it several seconds per turn. 'off' keeps it still.
