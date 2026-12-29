@@ -7,14 +7,19 @@
 ## Install
 
 ```sh
+brew tap matthewgson/tap
+brew trust matthewgson/tap           # if your Homebrew has this command: it loads no other people's formulae without it
 brew install matthewgson/tap/tilescape
 brew services start tilescape        # now, and at every login
+tilescape permissions                # shows where to allow it, and waits until you have
 ```
 
-macOS then asks for two permissions, under System Settings > Privacy & Security:
+Tilescape uses two permissions, under System Settings > Privacy & Security:
 
-- **Accessibility** is required: it is how windows are moved. Tilescape starts as soon as you allow it.
-- **Screen Recording** is optional and makes the animations smooth. Without it, windows move in steps and workspaces switch at once. Pictures stay in memory and are never saved. Run `brew services restart tilescape` after allowing it.
+- **System & App Protection Override** is required: it is how windows are moved. That is its name on macOS 27; before, it was **Accessibility**. (macOS 27 still has a page called Accessibility, but only for screen readers and the like.) Tilescape starts by itself once you allow it.
+- **Screen & System Audio Recording** is optional and makes the animations smooth. Without it, windows move in steps and workspaces switch at once. Pictures stay in memory and are never saved. macOS may quit Tilescape when you allow this; it comes back within about ten seconds. If not, run `brew services restart tilescape`.
+
+macOS does not always ask, nor put Tilescape in the list. Then drag it there from the Finder window that `tilescape permissions` opens, or click **+**.
 
 `tilescape quit` stops it and brings every window back on screen. After an update, run `brew services restart tilescape`: until then the old version goes on, without its smooth animations. To remove it: `brew services stop tilescape && brew uninstall tilescape`.
 

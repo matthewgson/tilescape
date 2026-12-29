@@ -12,6 +12,7 @@ mod geom;
 mod ipc;
 mod keys;
 mod motion;
+mod permission;
 mod query;
 mod screen;
 mod toml;
@@ -23,7 +24,7 @@ Tilescape, a tiling window manager for macOS
 
   tilescape daemon              run the window manager (Tilescape.app does this); with --answer-aerospace,
                                 also answer the `aerospace` command, for bars and scripts that use it
-  tilescape permissions         ask macOS for the permissions Tilescape needs
+  tilescape permissions         show how to give Tilescape the permissions it needs, and wait for them
   tilescape check-config [FILE] look for mistakes in the settings
   tilescape quit                stop it, bringing every window back on screen
   tilescape enable off|on       pause and resume
@@ -48,7 +49,9 @@ fn main() {
     let code = match first {
         _ if from_finder => daemon(false),
         Some("daemon") => daemon(args.iter().any(|a| a == "--answer-aerospace")),
-        Some("permissions") => permissions(),
+        Some("permissions") => permission::help(),
+        // Not for people: whether macOS allows Tilescape what it needs. See `permission::wait`.
+        Some("trusted") => i32::from(!ffi::trusted(false)),
         Some("check-config") => check(args.get(1)),
         Some("--version" | "version") => {
             println!("tilescape {}", env!("CARGO_PKG_VERSION"));
@@ -71,17 +74,6 @@ fn daemon(answer_aerospace: bool) -> i32 {
             1
         }
     }
-}
-
-/// Ask for both permissions and wait for the one that Tilescape cannot do without. Manages nothing.
-fn permissions() -> i32 {
-    ffi::may_capture(true); // For the animations. Without it, windows move in plain steps.
-    ffi::trusted(true);
-    while !ffi::trusted(false) {
-        std::thread::sleep(std::time::Duration::from_millis(500));
-    }
-    println!("granted"); // For scripts that wait for it.
-    0
 }
 
 fn check(file: Option<&String>) -> i32 {

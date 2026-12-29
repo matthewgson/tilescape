@@ -6,10 +6,17 @@ use std::io::{Read, Write};
 use std::os::unix::fs::PermissionsExt;
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 use std::sync::mpsc;
 use std::time::Duration;
 
 pub type Reply = Result<String, String>;
+
+static WAITING: AtomicBool = AtomicBool::new(false);
+/// Tilescape cannot do anything yet, because it waits for its permission.
+pub fn waiting(on: bool) {
+    WAITING.store(on, Relaxed);
+}
 
 /// Where the socket and the saved layout live.
 pub fn dir() -> PathBuf {
@@ -54,13 +61,23 @@ fn client(mut s: UnixStream) -> std::io::Result<()> {
 
 /// Have the main thread carry out a command, from another thread.
 pub fn run(args: Vec<String>) -> Reply {
+    if WAITING.load(Relaxed) {
+        if args[0] == "quit" {
+            std::thread::spawn(|| {
+                std::thread::sleep(Duration::from_millis(50)); // For the answer to get out.
+                std::process::exit(0);
+            });
+            return Ok(String::new());
+        }
+        return Err("Tilescape is waiting for its permission: tilescape permissions".into());
+    }
     let (tx, rx) = mpsc::channel();
     post(Event::Cli { args, reply: tx });
     rx.recv_timeout(Duration::from_secs(5)).unwrap_or_else(|_| Err("Tilescape did not answer".into()))
 }
 
-/// Send a command to the running Tilescape and print its answer. Returns the exit code.
-pub fn ask(args: &[String]) -> i32 {
+/// Send a command to the running Tilescape. Returns its exit code and its answer, or nothing if none is running.
+pub fn send(args: &[String]) -> Option<(u8, String)> {
     let go = || -> std::io::Result<(u8, String)> {
         let mut s = UnixStream::connect(dir().join("tilescape.sock"))?;
         s.set_read_timeout(Some(Duration::from_secs(6)))?;
@@ -72,14 +89,19 @@ pub fn ask(args: &[String]) -> i32 {
         s.read_to_string(&mut text)?;
         Ok((code[0], text))
     };
-    match go() {
-        Ok((code, text)) => {
+    go().ok()
+}
+
+/// Send a command to the running Tilescape and print its answer. Returns the exit code.
+pub fn ask(args: &[String]) -> i32 {
+    match send(args) {
+        Some((code, text)) => {
             // Not println!, which panics when the reader (`| head`) has gone.
             let line = if text.is_empty() { text } else { text + "\n" };
             let _ = if code == 0 { std::io::stdout().write_all(line.as_bytes()) } else { std::io::stderr().write_all(line.as_bytes()) };
             i32::from(code)
         }
-        Err(_) => {
+        None => {
             eprintln!("Tilescape is not running");
             2
         }

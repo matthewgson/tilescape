@@ -42,7 +42,8 @@ pub enum Event {
     SpaceChanged,
     Woke,
     MouseUp,
-    Stop,
+    /// With the exit code: see `App::stop`.
+    Stop(i32),
 }
 
 static INBOX: Mutex<Vec<Event>> = Mutex::new(vec![]);
@@ -164,12 +165,7 @@ pub fn run(answer_aerospace: bool) -> Result<(), String> {
     // "Prohibited" apps cannot be activated, so starting Tilescape never takes the keyboard. It becomes an
     // accessory (able to hold the keyboard on an empty workspace) once it is running; in the sandbox, never.
     msg!(bool; app, c"setActivationPolicy:", i64 = 2);
-    if !ffi::trusted(true) {
-        eprintln!("tilescape: waiting for permission: System Settings > Privacy & Security > Accessibility > Tilescape");
-        while !ffi::trusted(false) {
-            std::thread::sleep(Duration::from_millis(500));
-        }
-    }
+    crate::permission::wait();
     ffi::ax_timeout(1.0);
     let source = ffi::loop_source(drain);
     unsafe {
@@ -206,7 +202,7 @@ fn stop_on_signals() {
     let wait = move || {
         let mut sig = 0;
         unsafe { sigwait(&set, &mut sig) };
-        post(Event::Stop);
+        post(Event::Stop(1));
     };
     std::thread::Builder::new().name("signals".into()).stack_size(64 << 10).spawn(wait).expect("a thread");
 }
@@ -237,6 +233,11 @@ fn watch_system() {
     extern "C" fn screens(_: Id, _: Id) {
         post(Event::ScreensChanged);
     }
+    /// Another program, such as System Settings, asks Tilescape to quit. When this returns, macOS ends it.
+    extern "C" fn quits(_: Id, _: Id) {
+        post(Event::Stop(1));
+        drain(NIL);
+    }
     extern "C" fn mouse_up(_: Id, _: Id) {
         post(Event::MouseUp);
     }
@@ -258,6 +259,7 @@ fn watch_system() {
     }
     let own = msg!(Id; ffi::class(c"NSNotificationCenter"), c"defaultCenter");
     observe(own, name!("NSApplicationDidChangeScreenParametersNotification"), screens);
+    observe(own, name!("NSApplicationWillTerminateNotification"), quits);
     // Only button releases, which are rare: this does not wake Tilescape when the mouse moves.
     let up = msg!(Id; ffi::class(c"NSEvent"), c"addGlobalMonitorForEventsMatchingMask:handler:", u64 = 1 << 2, Id = ffi::block(mouse_up));
     if !up.is_null() {
@@ -461,7 +463,7 @@ impl App {
                 self.rescreen = Some(now + Duration::from_millis(500));
                 self.reapply = Some(now + Duration::from_secs(2));
             }
-            Event::Stop => self.stop(),
+            Event::Stop(code) => self.stop(code),
         }
     }
 
@@ -635,7 +637,7 @@ impl App {
                         self.unpark();
                     }
                 }
-                Effect::Quit => post(Event::Stop), // After answering whoever asked.
+                Effect::Quit => post(Event::Stop(0)), // After answering whoever asked.
             }
         }
         // Another app, such as a launcher, may have taken the keyboard since.
@@ -964,7 +966,9 @@ impl App {
         }
     }
 
-    fn stop(&mut self) {
+    /// `code` 0 is for the user's own `tilescape quit`. After anything else launchd starts Tilescape again, unless it
+    /// was launchd that ended it: macOS quits an app to give it Screen Recording, and does not always bring it back.
+    fn stop(&mut self, code: i32) -> ! {
         if self.world.enabled {
             self.save();
             self.unpark();
@@ -973,7 +977,7 @@ impl App {
         if self.answering {
             aerospace::stop();
         }
-        std::process::exit(0);
+        std::process::exit(code);
     }
 
     fn say(&self, s: impl FnOnce() -> String) {
