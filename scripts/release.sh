@@ -41,6 +41,10 @@ brew install -q --build-bottle "$FORMULA"
 work=$(mktemp -d); pushd "$work" >/dev/null
 brew bottle -q --json --root-url="https://github.com/$TAP_REPO/releases/download/tilescape-$V" "$FORMULA" >/dev/null
 json=$(ls ./*.bottle.json)
+# Homebrew names the bottle after the macOS that built it, and any older one would then build from source, without
+# our signature. The app itself runs on older ones.
+jq '.[].bottle.tags |= with_entries(.key as $built | .key = "arm64_tahoe" | .value.filename |= sub($built; "arm64_tahoe"))' "$json" > tahoe.json
+mv tahoe.json "$json"
 file=$(jq -r '.[].bottle.tags[].local_filename' "$json"); name=$(jq -r '.[].bottle.tags[].filename' "$json")
 # Homebrew builds without a keychain. Signed here, macOS keeps the permissions across versions.
 mkdir x; tar -xzf "$file" -C x
