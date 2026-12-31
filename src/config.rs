@@ -79,6 +79,8 @@ pub struct Config {
     /// Left, top, right, bottom.
     pub outer: [PerMonitor; 4],
     pub modes: Vec<(String, Vec<Binding>)>,
+    /// Keys that `[key-mapping]` gives another name than on a US keyboard.
+    names: Vec<(String, u32)>,
     pub rules: Vec<Rule>,
     pub insert: Insert,
     pub style: Style,
@@ -134,7 +136,7 @@ impl Config {
     pub fn key_of(&self, ws: &str) -> Option<Point> {
         let goes = |c: &Command| matches!(c, Command::Workspace { to: WsRef::Name(n), .. } if n == ws);
         let bound = self.bindings("main").iter().chain(self.modes.iter().flat_map(|m| &m.1)).find(|b| b.run.iter().any(goes)).map(|b| b.key);
-        key_place(bound.or_else(|| Some(hotkey(&ws.to_lowercase()).ok()?.1))?)
+        key_place(bound.or_else(|| Some(hotkey(&ws.to_lowercase(), &self.names).ok()?.1))?)
     }
 }
 
@@ -205,6 +207,31 @@ impl<'a> Reader<'a> {
         self.commands(key, v)
     }
 
+    /// AeroSpace's `[key-mapping]`: a preset, and names of one's own, which come first.
+    fn key_names(&mut self) -> Vec<(String, u32)> {
+        // The names of the same keys, row by row, on a US keyboard and on the others.
+        const US: &str = "minus equal q w e r t y u i o p leftSquareBracket rightSquareBracket a s d f g h j k l semicolon quote z x c v b n m comma period slash";
+        const DVORAK: &str = "leftSquareBracket rightSquareBracket quote comma period p y f g c r l slash equal a o e u i d h t n s minus semicolon q j k x b m w v z";
+        const COLEMAK: &str = "minus equal q w f p g j l u y semicolon leftSquareBracket rightSquareBracket a r s t d h n e i o quote z x c v b k m comma period slash";
+        let code = |us: &str| hotkey(us, &[]).ok().filter(|k| k.0 == 0).map(|k| k.1);
+        let mut out = vec![];
+        for (name, v) in dig(self.user, &["key-mapping", "key-notation-to-key-code"]).and_then(Value::table).map_or(&[][..], |t| &t.0) {
+            match v.str().and_then(code) {
+                Some(k) => out.push((name.clone(), k)),
+                None => self.warnings.push(format!("key-mapping.key-notation-to-key-code.{name}: value not understood")),
+            }
+        }
+        match dig(self.user, &["key-mapping", "preset"]).map(|v| v.str().unwrap_or_default()) {
+            None | Some("qwerty") => {}
+            Some(p @ ("dvorak" | "colemak")) => {
+                let theirs = if p == "dvorak" { DVORAK } else { COLEMAK };
+                out.extend(theirs.split(' ').zip(US.split(' ')).filter_map(|(name, us)| Some((name.to_string(), code(us)?))));
+            }
+            Some(_) => self.warnings.push("key-mapping.preset: value not understood".into()),
+        }
+        out
+    }
+
     fn motion(&mut self, key: &str) -> Motion {
         let ms = self.get(&["animations", key, "ms"], |v| v.num().filter(|n| *n >= 0.0)).unwrap_or(200.0);
         match self.get(&["animations", key, "curve"], curve).expect("default") {
@@ -225,13 +252,14 @@ impl<'a> Reader<'a> {
     fn read(&mut self) -> Result<Config, String> {
         let names = |v: &Value| Some(v.arr()?.iter().filter_map(|s| s.str().map(String::from)).collect::<Vec<_>>());
         let gap = |r: &mut Self, side: [&str; 2]| r.get(&["gaps", side[0], side[1]], per_monitor).unwrap_or_default();
+        let names_of_keys = self.key_names();
         let mut modes = vec![];
         let table = |t: &'a Table| t.get("mode").and_then(Value::table);
         for (mode, v) in &table(self.user).or(table(self.base)).expect("the built-in config has modes").0 {
             let mut list: Vec<Binding> = vec![];
             for (keys, run) in dig(v.table().unwrap_or(&Table::default()), &["binding"]).and_then(Value::table).map_or(&[][..], |t| &t.0) {
                 let run = self.commands(keys, Some(run));
-                match hotkey(keys) {
+                match hotkey(keys, &names_of_keys) {
                     Ok((mods, key)) => list.push(Binding { mods, key, text: keys.clone(), run }),
                     Err(e) => self.warnings.push(format!("{keys}: {e}")),
                 }
@@ -321,6 +349,7 @@ impl<'a> Reader<'a> {
             inner: (gap(self, ["inner", "horizontal"]), gap(self, ["inner", "vertical"])),
             outer: ["left", "top", "right", "bottom"].map(|s| gap(self, ["outer", s])),
             modes,
+            names: names_of_keys,
             rules,
             insert: self
                 .get(&["tilescape", "insert"], |v| match v.str()? {
@@ -458,8 +487,8 @@ fn key_place(code: u32) -> Option<Point> {
     ROWS.iter().enumerate().find_map(|(y, row)| Some(Point { x: row.iter().position(|k| *k == code)? as f64, y: y as f64 }))
 }
 
-/// `alt-shift-h` to Carbon modifier flags and a virtual key code.
-pub fn hotkey(text: &str) -> Result<(u32, u32), String> {
+/// `alt-shift-h` to Carbon modifier flags and a virtual key code. `names` are keys that go by other names.
+pub fn hotkey(text: &str, names: &[(String, u32)]) -> Result<(u32, u32), String> {
     let mut parts: Vec<&str> = text.split('-').collect();
     let key = parts.pop().unwrap_or_default();
     let mut mods = 0;
@@ -491,7 +520,8 @@ pub fn hotkey(text: &str) -> Result<(u32, u32), String> {
         ("forwardDelete", 117), ("end", 119), ("pageDown", 121),
         ("left", 123), ("right", 124), ("down", 125), ("up", 126),
     ];
-    KEYS.iter().find(|k| k.0 == key).map(|k| (mods, k.1)).ok_or_else(|| format!("unknown key '{key}'"))
+    let own = names.iter().find(|n| n.0 == key).map(|n| n.1);
+    own.or_else(|| KEYS.iter().find(|k| k.0 == key).map(|k| k.1)).map(|k| (mods, k)).ok_or_else(|| format!("unknown key '{key}'"))
 }
 
 #[cfg(test)]
@@ -519,12 +549,34 @@ mod tests {
     #[test]
     fn a_press_keeps_its_meaning_when_the_mode_changes() {
         let c = parse(DEFAULT).unwrap();
-        let run = |mode: &str, k: &str| hotkey(k).ok().and_then(|(m, k)| c.bound(mode, m | k)).map(|b| b.run.clone());
+        let run = |mode: &str, k: &str| hotkey(k, &[]).ok().and_then(|(m, k)| c.bound(mode, m | k)).map(|b| b.run.clone());
         // Both are the fourth of their list. Pressed right after alt-shift-;, the first one closed all other windows.
         assert_eq!((c.bindings("main")[3].text.as_str(), c.bindings("service")[3].text.as_str()), ("alt-j", "backspace"));
         assert_eq!(run("main", "alt-j"), Some(vec![Command::Focus(Dir::Down)]));
         assert_eq!(run("service", "alt-j"), None);
         assert_eq!(run("service", "alt-shift-j"), Some(vec![Command::Join(Dir::Down), Command::Mode("main".into())]));
+    }
+
+    #[test]
+    fn keys_go_by_the_names_of_the_keyboard_layout() {
+        let keys = |map: &str| {
+            let c = parse(&format!("[key-mapping]\n{map}\n[mode.main.binding]\nalt-h = 'workspace S'\nalt-semicolon = 'close'\nalt-tab = 'close'\nalt-z = 'close'")).unwrap();
+            (c.warnings.clone(), c.bindings("main").iter().map(|b| b.key).collect::<Vec<_>>(), c.key_of("O").map(|p| (p.x, p.y)))
+        };
+        // The keys that a US keyboard calls h ; tab z, then those that say so with the preset: j z tab /, and h p tab z.
+        assert_eq!(keys("preset = 'qwerty'"), (vec![], vec![4, 41, 48, 6], Some((9.0, 1.0))));
+        assert_eq!(keys("preset = 'dvorak'"), (vec![], vec![38, 6, 48, 44], Some((2.0, 2.0))));
+        assert_eq!(keys("preset = 'colemak'"), (vec![], vec![4, 35, 48, 6], Some((10.0, 2.0))));
+        assert_eq!(keys("preset = 'dvorak'\n[key-mapping.key-notation-to-key-code]\nh = 'u'").1, [32, 6, 48, 44]);
+        assert_eq!(keys("preset = 'azerty'\nkey-notation-to-key-code.h = 'ü'").0.len(), 2);
+        // Every key has one name.
+        for p in ["dvorak", "colemak"] {
+            let c = parse(&format!("key-mapping.preset = '{p}'")).unwrap();
+            let (mut a, mut b): (Vec<_>, Vec<_>) = c.names.iter().cloned().unzip();
+            (a.sort(), b.sort());
+            (a.dedup(), b.dedup());
+            assert_eq!((a.len(), b.len()), (35, 35));
+        }
     }
 
     #[test]
