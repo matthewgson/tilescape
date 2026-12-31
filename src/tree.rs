@@ -526,10 +526,21 @@ impl Tree {
             Amount::To(s) => s,
         };
         let new = want.min(total - MIN_TILE * (kids.len() - 1) as f64).max(MIN_TILE.min(total / 2.0));
-        for (i, &k) in kids.iter().enumerate() {
-            self.m(k).weight = if i == at { new } else { sizes[i] / others * (total - new) };
-        }
+        let now: Vec<f64> = sizes.iter().enumerate().map(|(i, s)| if i == at { new } else { s / others * (total - new) }).collect();
+        self.weigh(parent, &kids, &now);
         true
+    }
+
+    /// Give the present `kids` of `parent` new weights. The absent ones keep their share for when they return.
+    fn weigh(&mut self, parent: Nid, kids: &[Nid], now: &[f64]) {
+        let was: f64 = kids.iter().map(|&k| self.n(k).weight).sum();
+        let scale = now.iter().sum::<f64>() / was;
+        for k in self.kids(parent).to_vec() {
+            self.m(k).weight = match kids.iter().position(|&p| p == k) {
+                Some(i) => now[i],
+                None => self.n(k).weight * scale,
+            };
+        }
     }
 
     /// Follow a mouse resize: move the shared edges of `wid` to where `now` puts them.
@@ -555,10 +566,9 @@ impl Tree {
                 if self.axis(p) == dir.axis() && self.layout_of(p) == Some(Layout::Tiles) && j < kids.len() {
                     let sizes: Vec<f64> = kids.iter().map(|&k| self.extent(k, dir.axis()).max(1.0)).collect();
                     let grow = grow.min(sizes[j] - MIN_TILE).max(MIN_TILE - sizes[i]);
-                    for (n, &k) in kids.iter().enumerate() {
-                        let d = if n == i { grow } else if n == j { -grow } else { 0.0 };
-                        self.m(k).weight = (sizes[n] + d).max(1.0);
-                    }
+                    let d = |n: usize| if n == i { grow } else if n == j { -grow } else { 0.0 };
+                    let now: Vec<f64> = sizes.iter().enumerate().map(|(n, s)| (s + d(n)).max(1.0)).collect();
+                    self.weigh(p, &kids, &now);
                     break;
                 }
                 at = p;
@@ -864,6 +874,25 @@ mod tests {
         assert_eq!(t.look(1, Dir::Right), Some(3));
         t.set_absent(2, false);
         assert_eq!(rects(&mut t), before);
+    }
+
+    /// A minimized window comes back to a tile of a useful size, whatever was resized meanwhile.
+    #[test]
+    fn resizing_keeps_the_share_of_absent_windows() {
+        for drag in [false, true] {
+            let mut t = tree(&[1, 2, 3]);
+            t.set_absent(2, true);
+            let r = rects(&mut t)[&1];
+            if drag {
+                t.drag_edges(1, Rect { w: r.w + 100.0, ..r });
+            } else {
+                t.resize(1, Dimension::Smart, Amount::By(100.0));
+            }
+            assert!((rects(&mut t)[&1].w - r.w - 100.0).abs() <= 1.0);
+            t.set_absent(2, false);
+            let w = rects(&mut t)[&2].w;
+            assert!((w - 980.0 / 3.0).abs() <= 1.0, "{w}");
+        }
     }
 
     #[test]
