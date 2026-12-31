@@ -509,6 +509,13 @@ impl App {
 
     fn moved_itself(&mut self, wid: Wid, rect: Rect, now: Instant) {
         let Some(kind) = self.world.wins.get(&wid).map(|w| w.kind) else { return };
+        // macOS moves windows about when displays change, and it says so before the world knows the new ones.
+        if self.world.mons.iter().any(|m| ffi::display_frame(m.id) != m.frame) {
+            self.rescreen.get_or_insert(now + Duration::from_millis(250));
+        }
+        if self.rescreen.is_some() {
+            return; // It puts everything in its place.
+        }
         let Some(s) = self.sent.get_mut(&wid).filter(|s| s.settled) else { return };
         if self.live.is_some() {
             return;

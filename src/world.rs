@@ -307,10 +307,11 @@ impl World {
         for i in 0..self.wss.len() {
             let ws = &self.wss[i];
             let mon = self.wanted_monitor(&ws.name, ws.home.as_deref()).unwrap_or(main);
-            if let Some(from) = old.iter().find(|m| m.id == ws.mon).filter(|m| m.id != mon).map(|m| m.frame) {
-                let to = self.mon(mon).visible;
+            // The same screen counts, too: it has other coordinates once the main one is gone.
+            let to = self.mon(mon).clone();
+            if let Some(from) = old.iter().find(|m| m.id == ws.mon).map(|m| m.frame).filter(|f| *f != to.frame) {
                 for f in self.wss[i].floats.clone() {
-                    self.wins.entry(f).and_modify(|w| w.float = w.float.offset(to.x - from.x, to.y - from.y).clamp_into(&to));
+                    self.wins.entry(f).and_modify(|w| w.float = w.float.offset(to.frame.x - from.x, to.frame.y - from.y).clamp_into(&to.visible));
                 }
             }
             self.wss[i].mon = mon;
@@ -1274,6 +1275,33 @@ mod tests {
         run(&mut w, "workspace R");
         w.set_monitors(vec![back(true), laptop()]);
         assert_eq!((w.active_on(7), on(&w, 2).as_str(), w.focused_ws()), ("R", "P0", "R"));
+    }
+
+    #[test]
+    fn floating_windows_stay_on_their_screen() {
+        let mut w = world();
+        // Menu bars and the like.
+        let seen = |m: Monitor| Monitor { visible: Rect::new(m.frame.x, m.frame.y + 30.0, m.frame.w, m.frame.h - 30.0), ..m };
+        let alone = || seen(Monitor { main: true, ..mon(2, "Built-in Retina Display", Rect::new(0.0, 0.0, 1728.0, 1117.0)) });
+        w.set_monitors(vec![seen(big()), seen(laptop())]);
+        for (ws, id) in [("9", 1), ("1", 2)] {
+            run(&mut w, &format!("workspace {ws}"));
+            open(&mut w, 10, &[id]);
+            run(&mut w, "layout floating");
+        }
+        let (side, main) = (Rect::new(3000.0, 700.0, 500.0, 400.0), Rect::new(200.0, 300.0, 500.0, 400.0));
+        w.floated(1, side);
+        w.floated(2, main);
+        for _ in 0..3 {
+            // The laptop's screen is now the main one, so it starts at zero.
+            w.set_monitors(vec![alone()]);
+            assert_eq!((w.wins[&1].float, w.wins[&2].float), (side.offset(-2560.0, -323.0), main));
+            w.set_monitors(vec![seen(big()), seen(laptop())]);
+            assert_eq!((w.wins[&1].float, w.wins[&2].float), (side, main));
+        }
+        // Fewer pixels on the same screen.
+        w.set_monitors(vec![Monitor { main: true, ..mon(2, "Built-in Retina Display", Rect::new(0.0, 0.0, 800.0, 600.0)) }]);
+        assert!(w.wins.values().all(|w| Rect::new(0.0, 0.0, 800.0, 600.0).overlap(&w.float) == 200_000.0));
     }
 
     #[test]
