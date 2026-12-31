@@ -581,7 +581,7 @@ impl Tree {
     /// The least room `id` needs along `axis`, from the minimum sizes learned per window.
     fn need(&self, id: Nid, axis: Axis, sp: &Spacing, mins: &HashMap<Wid, (f64, f64)>) -> f64 {
         match self.n(id).kind {
-            Kind::Win(w) => mins.get(&w).map_or(1.0, |m| if axis == Axis::H { m.0 } else { m.1 }),
+            Kind::Win(w) => mins.get(&w).map_or(1.0, |m| if axis == Axis::H { m.0 } else { m.1 }).max(1.0),
             Kind::Con { axis: a, layout, .. } => {
                 let kids = self.present_kids(id);
                 let each = kids.iter().map(|&k| self.need(k, axis, sp, mins));
@@ -619,7 +619,7 @@ impl Tree {
         };
         if layout == Layout::Accordion {
             let recent = self.recent_kid(id).and_then(|r| kids.iter().position(|&k| k == r)).unwrap_or(0);
-            let (last, p) = (kids.len() - 1, sp.accordion);
+            let (last, p) = (kids.len() - 1, sp.accordion.min((room - 1.0).max(0.0) / 2.0));
             for (i, &k) in kids.iter().enumerate() {
                 let (before, after) = match i {
                     0 if last == 0 => (0.0, 0.0),
@@ -742,7 +742,9 @@ impl Tree {
 fn shares(room: f64, weights: &[f64], needs: &[f64]) -> Vec<f64> {
     let total_need: f64 = needs.iter().sum();
     if total_need >= room {
-        return needs.iter().map(|n| n / total_need * room).collect();
+        // One point for each (`room` has that much), and the rest by need.
+        let (n, more) = (needs.len() as f64, total_need - needs.len() as f64);
+        return needs.iter().map(|need| 1.0 + if more > 0.0 { (need - 1.0) / more * (room - n) } else { 0.0 }).collect();
     }
     let mut fixed = vec![false; weights.len()];
     loop {
@@ -900,6 +902,21 @@ mod tests {
         let mut t = tree(&[1, 2]);
         let r: HashMap<_, _> = t.arrange(AREA, &SP, &HashMap::from([(2, (700.0, 10.0))])).into_iter().collect();
         assert_eq!((r[&1].w, r[&2].w), (290.0, 700.0));
+    }
+
+    #[test]
+    fn every_window_gets_some_room() {
+        // Two that need more than there is, and one that needs nothing.
+        let mut t = tree(&[1, 2, 3]);
+        let r = t.arrange(AREA, &SP, &HashMap::from([(1, (2000.0, 1.0)), (2, (2000.0, 1.0))]));
+        assert!(r.iter().all(|r| r.1.w >= 1.0) && r[2].1.right() == 1000.0, "{r:?}");
+        // The padding of an accordion is wider than its column.
+        t.set_layout(None, Some(Layout::Accordion), None);
+        t.touch(1);
+        for w in [40.0, 61.0, 1.0] {
+            let r = t.arrange(Rect { w, ..AREA }, &SP, &HashMap::new());
+            assert!(r.iter().all(|r| r.1.w >= 1.0 && r.1.x >= 0.0 && r.1.right() <= w), "{r:?}");
+        }
     }
 
     #[test]
