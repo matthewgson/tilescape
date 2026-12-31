@@ -244,7 +244,6 @@ impl State {
             }
             Err(_) => vec![],
         };
-        self.backoff = Duration::from_millis(50);
         let now = Instant::now();
         // Apps leave out windows on a Space that is not showing, as when one opens on the desktop
         // while another app fills the screen. Those are known from their announcement only.
@@ -260,7 +259,7 @@ impl State {
         if !self.unlisted.is_empty() {
             self.again = Some(now + Duration::from_millis(150));
         }
-        let mut listed = vec![];
+        let (mut listed, mut silent) = (vec![], false);
         for el in list {
             let Some(id) = el.window_id() else { continue };
             listed.push(id);
@@ -270,7 +269,7 @@ impl State {
                 let report = Report { id, kind: Kind::Tile, title: String::new(), frame: Rect::default(), minimized: false, native_full: false };
                 self.wins.insert(id, Known { el, kind: None, report, born: now, changing: None });
             }
-            self.read(id, now);
+            silent |= self.read(id, now).is_err_and(|e| e == ffi::AX_CANNOT_COMPLETE) && self.wins[&id].kind.is_none();
         }
         // Accessibility leaves out windows on other Spaces and of hidden apps, so a missing
         // window is gone only if the window server agrees. On its way into or out of full screen
@@ -285,6 +284,12 @@ impl State {
         });
         if self.wins.values().any(|k| k.changing.is_some() || now.duration_since(k.born) < SETTLING) {
             self.again = Some(now + Duration::from_millis(150));
+        }
+        // The app hung between the list and a new window: nobody else would ask about that one again.
+        if silent {
+            self.retry();
+        } else {
+            self.backoff = Duration::from_millis(50);
         }
 
         let mut out: Vec<Report> = self.wins.values().filter_map(|k| Some(Report { kind: k.kind?, ..k.report.clone() })).collect();
@@ -311,7 +316,7 @@ impl State {
         }
     }
 
-    fn read(&mut self, id: Wid, now: Instant) {
+    fn read(&mut self, id: Wid, now: Instant) -> Result<(), i32> {
         let k = self.wins.get_mut(&id).expect("listed");
         let attrs = [
             name!("AXPosition"),
@@ -324,13 +329,17 @@ impl State {
             name!("AXFullScreenButton"),
             name!("AXIdentifier"),
         ];
-        let Ok(v) = k.el.get_all(&attrs) else { return };
+        let v = k.el.get_all(&attrs)?;
         if v.len() != attrs.len() {
-            return;
+            return Ok(());
         }
         let r = &mut k.report;
         if let Some(f) = ffi::ax_rect(v[0].id(), v[1].id()) {
-            r.frame = f;
+            if k.kind.is_none() {
+                r.frame = f;
+            } else if !f.near(&r.frame, 0.5) {
+                self.seen.moved.borrow_mut().push(id); // `follow_up` tells of it. Noted here, it would go unnoticed.
+            }
         }
         r.minimized = boolean(v[2].id()).unwrap_or(false);
         r.native_full = boolean(v[3].id()).unwrap_or(false);
@@ -353,6 +362,7 @@ impl State {
         } else if r.native_full && k.kind.is_none() {
             k.kind = Some(Kind::Tile);
         }
+        Ok(())
     }
 
     fn focused_window(&self) -> Option<Wid> {
