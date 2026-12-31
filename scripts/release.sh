@@ -61,8 +61,10 @@ popd >/dev/null; rm -rf "$work"
 git -C "$TAP" add Formula/tilescape.rb
 git -C "$TAP" commit -qm "tilescape $V" -- Formula/tilescape.rb
 git -C "$TAP" push -q
-# Remove what only the build needed (rust, llvm, ...).
+# Remove what only the build needed (rust, llvm, ...), but nothing that was there before needs by now: the build may have upgraded that.
 new=$(comm -13 <(echo "$before") <(brew list --formula -1 | sort) | grep -vx tilescape || true)
+needed=$(brew deps --union $before | sort) || needed=$new
+new=$(comm -23 <(echo "$new") <(echo "$needed"))
 [ -z "$new" ] || brew uninstall -q --ignore-dependencies $new
 
 echo "==> 4/4 Verify: install the bottle"
