@@ -104,6 +104,14 @@ struct Live {
     motion: Motion,
 }
 
+impl Live {
+    /// Where the windows that `moves` leaves alone were going. A new movement ends this one, and they
+    /// would stop halfway.
+    fn unfinished(self, moves: &[(Wid, Rect, bool)]) -> impl Iterator<Item = (Wid, Rect)> {
+        self.items.into_iter().filter(|i| !moves.iter().any(|m| m.0 == i.0)).map(|i| (i.0, i.2))
+    }
+}
+
 struct Drag {
     wid: Wid,
     resizing: bool,
@@ -799,10 +807,15 @@ impl App {
             self.fx.cover(c, &self.world.cfg);
         }
 
+        if let Some(l) = self.live.take_if(|_| !moves.is_empty()) {
+            for (wid, rect) in l.unfinished(&moves).filter(|(w, _)| Some(*w) != dragged) {
+                if let Some(s) = self.sent.get(&wid) {
+                    self.send(wid, Req::SetFrame { wid, rect, seq: s.seq, quick: false });
+                }
+            }
+        }
         if !stepped.is_empty() {
             self.live = Some(Live { items: stepped.clone(), began: t, motion: self.world.cfg.windows });
-        } else if !moves.is_empty() {
-            self.live = None;
         }
         let first = self.seq + 1;
         for &(wid, rect, parked) in &moves {
@@ -1027,6 +1040,13 @@ fn boot_line() -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_new_movement_does_not_strand_the_windows_of_the_last() {
+        let (a, b) = (Rect::new(0.0, 0.0, 500.0, 800.0), Rect::new(500.0, 0.0, 500.0, 800.0));
+        let l = Live { items: vec![(1, a, b), (2, b, a)], began: Instant::now(), motion: Motion::spring(600.0, 39.0) };
+        assert_eq!(l.unfinished(&[(2, b, false), (3, a, false)]).collect::<Vec<_>>(), [(1, b)]);
+    }
 
     #[test]
     fn programs_can_be_ended() {
