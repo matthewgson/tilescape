@@ -21,7 +21,7 @@ pub enum Req {
     Raise(Wid),
     Close(Wid),
     Minimize(Wid),
-    NativeFullscreen(Wid),
+    NativeFullscreen(Wid, Option<bool>),
     Stop,
 }
 
@@ -398,9 +398,9 @@ impl State {
                     k.el.set_bool(name!("AXMinimized"), true);
                 }
             }
-            Req::NativeFullscreen(w) => {
+            Req::NativeFullscreen(w, on) => {
                 if let Some(k) = self.wins.get(&w) {
-                    k.el.set_bool(name!("AXFullScreen"), !k.report.native_full);
+                    k.el.set_bool(name!("AXFullScreen"), on.unwrap_or(!k.report.native_full));
                 }
             }
             Req::Stop => {}

@@ -615,7 +615,7 @@ impl App {
                     self.send(w, Req::Close(w));
                 }
                 Effect::Minimize(w) => self.send(w, Req::Minimize(w)),
-                Effect::NativeFullscreen(w) => self.send(w, Req::NativeFullscreen(w)),
+                Effect::NativeFullscreen(w, on) => self.send(w, Req::NativeFullscreen(w, on)),
                 Effect::Exec(s) => self.exec(vec!["/bin/bash".into(), "-c".into(), s]),
                 Effect::Mouse { window, lazy } => self.move_mouse(window, lazy),
                 Effect::ModeChanged => {

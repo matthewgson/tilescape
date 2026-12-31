@@ -119,7 +119,7 @@ pub enum Effect {
     /// Give the keyboard to the focused window even if the focus did not change.
     Refocus,
     Close(Wid),
-    NativeFullscreen(Wid),
+    NativeFullscreen(Wid, Option<bool>),
     Minimize(Wid),
     Exec(String),
     Mouse { window: bool, lazy: bool },
@@ -631,7 +631,12 @@ impl World {
         let mon = self.focused_monitor();
         let here: Vec<&Ws> = self.wss.iter().filter(|w| w.mon == mon && (self.occupied(w) || w.name == self.focus_ws)).collect();
         let i = here.iter().position(|w| w.name == self.focus_ws)?;
-        let j = if *to == WsRef::Next { i + 1 } else { i.wrapping_sub(1) };
+        let j = match to {
+            WsRef::Next(true) => (i + 1) % here.len(),
+            WsRef::Prev(true) => (i + here.len() - 1) % here.len(),
+            WsRef::Next(_) => i + 1,
+            _ => i.wrapping_sub(1),
+        };
         here.get(j).map(|w| w.name.clone())
     }
 
@@ -807,9 +812,15 @@ impl World {
                 let w = self.wins.get_mut(&need()?).expect("known");
                 w.full = on.unwrap_or(!w.full);
             }
-            Command::NativeFullscreen => fx.push(Effect::NativeFullscreen(need()?)),
+            Command::NativeFullscreen(on) => fx.push(Effect::NativeFullscreen(need()?, *on)),
             Command::Minimize => fx.push(Effect::Minimize(need()?)),
-            Command::Close => fx.push(Effect::Close(need()?)),
+            Command::Close(window) => {
+                let wid = window.map_or_else(need, Ok)?;
+                if !self.wins.contains_key(&wid) {
+                    return Err(format!("there is no window {wid}"));
+                }
+                fx.push(Effect::Close(wid));
+            }
             Command::CloseOthers => {
                 let keep = need()?;
                 let ws = self.ws(&here).expect("focused");
@@ -1518,6 +1529,29 @@ mod tests {
             n.detected(id, true);
         }
         assert_eq!((n.wins[&1].ws.as_str(), n.wins[&2].ws.as_str()), (up.as_str(), "7"));
+    }
+
+    #[test]
+    fn closes_the_window_it_was_told() {
+        let mut w = world();
+        open(&mut w, 10, &[1, 2]);
+        assert_eq!((run(&mut w, "close"), run(&mut w, "close --window-id 1")), (vec![Effect::Close(2)], vec![Effect::Close(1)]));
+        assert!(w.run(&command::parse("close --window-id 9").unwrap()).is_err());
+    }
+
+    #[test]
+    fn next_and_prev_can_go_around() {
+        let mut w = world();
+        for (ws, id) in [("4", 3), ("3", 2), ("1", 1)] {
+            run(&mut w, &format!("workspace {ws}"));
+            open(&mut w, 10, &[id]);
+        }
+        let mut go = |c: &str| {
+            run(&mut w, c);
+            w.focused_ws().to_string()
+        };
+        assert_eq!([go("workspace prev"), go("workspace --wrap-around prev"), go("workspace next")], ["1", "4", "4"]);
+        assert_eq!([go("workspace --wrap-around next"), go("workspace --wrap-around next")], ["1", "3"]);
     }
 
     #[test]

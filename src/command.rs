@@ -14,8 +14,9 @@ pub enum MonRef {
 #[derive(Clone, Debug, PartialEq)]
 pub enum WsRef {
     Name(String),
-    Next,
-    Prev,
+    /// Whether to go on at the other end.
+    Next(bool),
+    Prev(bool),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -46,9 +47,10 @@ pub enum Command {
     Flatten,
     Balance,
     Fullscreen(Option<bool>),
-    NativeFullscreen,
+    NativeFullscreen(Option<bool>),
     Minimize,
-    Close,
+    /// The focused window or another one.
+    Close(Option<Wid>),
     CloseOthers,
     Mode(String),
     Reload,
@@ -68,7 +70,7 @@ impl Command {
     /// Whether the user expects the keyboard to be in a tiled window afterward.
     pub fn moves_focus(&self) -> bool {
         use Command::*;
-        !matches!(self, Mode(_) | Reload | Exec(_) | MoveMouse { .. } | Enable(_) | Quit | OpenOn { .. } | ToWorkspace { window: Some(_), .. })
+        !matches!(self, Mode(_) | Reload | Exec(_) | MoveMouse { .. } | Enable(_) | Quit | OpenOn { .. } | ToWorkspace { window: Some(_), .. } | Close(Some(_)))
     }
 }
 
@@ -130,10 +132,11 @@ pub fn parse_args(args: &[String]) -> Result<Command, String> {
         Some("off") => Ok(Some(false)),
         Some(x) => Err(format!("{name}: expected on, off or toggle, not '{x}'")),
     };
+    let wrap = has("--wrap-around");
     let ws = || match first {
         None => Err(format!("{name}: which workspace?")),
-        Some("next") => Ok(WsRef::Next),
-        Some("prev") => Ok(WsRef::Prev),
+        Some("next") => Ok(WsRef::Next(wrap)),
+        Some("prev") => Ok(WsRef::Prev(wrap)),
         Some(n) => Ok(WsRef::Name(n.into())),
     };
     let mon = || match first {
@@ -142,8 +145,10 @@ pub fn parse_args(args: &[String]) -> Result<Command, String> {
         Some("prev") => Ok(MonRef::Prev),
         Some(n) => Ok(Dir::parse(n).map_or_else(|| MonRef::Name(n.into()), MonRef::Dir)),
     };
-    let wrap = has("--wrap-around");
     let follow = has("--focus-follows-window");
+    if window.is_some() && !matches!(name.as_str(), "focus" | "move-node-to-workspace" | "close") {
+        return Err(format!("{name}: only works on the focused window, without --window-id")); // Not on the wrong one.
+    }
     Ok(match name.as_str() {
         "focus" => match (window, first) {
             (Some(id), _) => Command::FocusWindow(id),
@@ -200,9 +205,9 @@ pub fn parse_args(args: &[String]) -> Result<Command, String> {
         "flatten-workspace-tree" => Command::Flatten,
         "balance-sizes" => Command::Balance,
         "fullscreen" => Command::Fullscreen(onoff()?),
-        "macos-native-fullscreen" => Command::NativeFullscreen,
+        "macos-native-fullscreen" => Command::NativeFullscreen(onoff()?),
         "macos-native-minimize" => Command::Minimize,
-        "close" => Command::Close,
+        "close" => Command::Close(window),
         "close-all-windows-but-current" => Command::CloseOthers,
         "mode" => Command::Mode(first.ok_or("mode: which one?")?.into()),
         "reload-config" => Command::Reload,
@@ -250,5 +255,6 @@ mod tests {
         assert_eq!(parse("fucus left"), Err("unknown command 'fucus'".into()));
         assert!(parse("focus sideways").unwrap_err().contains("left, down, up or right"));
         assert!(parse("resize smart lots").is_err());
+        assert!(parse("move --window-id 7 left").unwrap_err().contains("focused window"));
     }
 }
