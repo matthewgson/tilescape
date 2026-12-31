@@ -514,7 +514,8 @@ impl App {
             return;
         }
         let was = std::mem::replace(&mut s.got, rect);
-        if ffi::mouse_down() && !s.parked {
+        // Another window that moves meanwhile, because its app was slow, is not what the user holds.
+        if ffi::mouse_down() && !s.parked && self.drag.as_ref().is_none_or(|d| d.wid == wid) {
             let resizing = self.drag.as_ref().is_some_and(|d| d.wid == wid && d.resizing) || !rect.same_size(&was, 1.0);
             self.drag = Some(Drag { wid, resizing, rect });
             if kind == Kind::Tile && resizing {
@@ -534,7 +535,7 @@ impl App {
             return; // macOS nudges parked windows a little; they are still out of sight.
         }
         // The app moved a window that Tilescape placed. Put it back, but do not fight over it.
-        s.strikes = if now.duration_since(s.struck) > Duration::from_secs(5) { 1 } else { s.strikes + 1 };
+        s.strikes = if now.duration_since(s.struck) > Duration::from_secs(5) { 1 } else { s.strikes.saturating_add(1) };
         s.struck = now;
         if s.strikes <= 3 {
             s.rect = Rect::default(); // Differs from any real frame, so it is sent again.
