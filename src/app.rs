@@ -510,7 +510,7 @@ impl App {
             return;
         }
         let was = std::mem::replace(&mut s.got, rect);
-        let real = Some(rect).filter(|_| !s.parked);
+        let real = (!s.parked).then_some(rect);
         self.world.wins.entry(wid).and_modify(|w| w.real = real);
         // Another window that moves meanwhile, because its app was slow, is not what the user holds.
         if ffi::mouse_down() && !s.parked && self.drag.as_ref().is_none_or(|d| d.wid == wid) {

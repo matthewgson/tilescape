@@ -573,8 +573,10 @@ mod tests {
         for p in ["dvorak", "colemak"] {
             let c = parse(&format!("key-mapping.preset = '{p}'")).unwrap();
             let (mut a, mut b): (Vec<_>, Vec<_>) = c.names.iter().cloned().unzip();
-            (a.sort(), b.sort());
-            (a.dedup(), b.dedup());
+            a.sort();
+            b.sort();
+            a.dedup();
+            b.dedup();
             assert_eq!((a.len(), b.len()), (35, 35));
         }
     }
