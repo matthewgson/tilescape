@@ -77,6 +77,8 @@ pub struct Win {
     pub minimized: bool,
     pub native_full: bool,
     pub full: bool,
+    /// The saved layout had a place for it.
+    pub restored: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -448,6 +450,7 @@ impl World {
                 minimized: r.minimized,
                 native_full: r.native_full,
                 full: false,
+                restored: saved.is_some(),
             },
         );
         if saved.is_none() {
@@ -497,14 +500,24 @@ impl World {
     /// At startup, tile a window on the monitor it is on instead of the focused one.
     pub fn keep_on_monitor(&mut self, wid: Wid, frame: Rect) {
         let mon = self.monitor_at(frame.center());
-        if self.wins.get(&wid).is_some_and(|w| self.ws(&w.ws).is_some_and(|s| s.mon != mon)) {
+        // After a crash it may be parked in the corner of another monitor than its own.
+        if self.wins.get(&wid).is_some_and(|w| !w.restored && self.ws(&w.ws).is_some_and(|s| s.mon != mon)) {
             let here = self.active_on(mon).to_string();
             self.send_to_ws(wid, &here, false);
         }
     }
 
+    /// Apply the window rules to a new window.
+    pub fn detected(&mut self, wid: Wid, starting: bool) {
+        let Some(w) = self.wins.get(&wid).filter(|w| !w.restored) else { return };
+        let app = self.apps.get(&w.pid).cloned().unwrap_or_default();
+        for c in self.cfg.rules_for(&app, &w.title, &w.ws, starting) {
+            self.apply_to(wid, &c);
+        }
+    }
+
     /// Run a window rule's command on the window it matched.
-    pub fn apply_to(&mut self, wid: Wid, cmd: &Command) {
+    fn apply_to(&mut self, wid: Wid, cmd: &Command) {
         match cmd {
             Command::ToWorkspace { to: WsRef::Name(n), .. } => self.send_to_ws(wid, n, false),
             Command::Layout(w) if w[..] == [Word::Floating] => self.set_kind(wid, Kind::Float),
@@ -1460,6 +1473,31 @@ mod tests {
         assert_ne!(w.place(), before);
         let strip = |p: Placement| p.shown.iter().map(|s| (s.wid, s.rect)).collect::<std::collections::BTreeMap<_, _>>().into_iter().map(|(w, r)| (w, r.w, r.h)).collect::<Vec<_>>();
         assert_eq!(strip(n.place()), strip(w.place()));
+    }
+
+    #[test]
+    fn a_crash_leaves_every_window_on_its_workspace() {
+        // The laptop on top of a wider display, so windows of the one are parked in a corner of the other.
+        let c = "[[on-window-detected]]\nrun = 'move-node-to-workspace 7'";
+        let screens = || vec![big(), mon(2, "Built-in Retina Display", Rect::new(400.0, -1117.0, 1728.0, 1117.0))];
+        let mut w = World::new(config::parse(c).unwrap(), screens());
+        let up = w.active_on(2).to_string();
+        run(&mut w, &format!("workspace {up}"));
+        open(&mut w, 10, &[1]);
+        run(&mut w, "move-workspace-to-monitor next");
+        run(&mut w, "move-workspace-to-monitor prev");
+        run(&mut w, "workspace 4");
+        run(&mut w, "move-workspace-to-monitor prev");
+        let corner = w.place().parked[0].1;
+        assert_eq!(w.monitor_at(corner.center()), 1);
+        let mut n = World::new(config::parse(c).unwrap(), screens());
+        n.restore(&w.save());
+        n.sync_app(10, &[Report { frame: corner, ..rep(1, Kind::Tile) }, rep(2, Kind::Tile)], Instant::now());
+        for id in [1, 2] {
+            n.keep_on_monitor(id, corner);
+            n.detected(id, true);
+        }
+        assert_eq!((n.wins[&1].ws.as_str(), n.wins[&2].ws.as_str()), (up.as_str(), "7"));
     }
 
     #[test]

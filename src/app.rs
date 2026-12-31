@@ -414,7 +414,7 @@ impl App {
                     if self.starting.is_some() && let Some(r) = list.iter().find(|r| r.id == *wid) {
                         self.world.keep_on_monitor(*wid, r.frame);
                     }
-                    self.apply_rules(*wid);
+                    self.world.detected(*wid, self.starting.is_some());
                 }
                 if let Some((waiting, _)) = &mut self.starting {
                     waiting.remove(&pid);
@@ -491,17 +491,6 @@ impl App {
                 self.keyboard = Some(wid); // On `Reject` the next commit sees the mismatch and fixes it.
                 self.touch(true);
             }
-        }
-    }
-
-    fn apply_rules(&mut self, wid: Wid) {
-        let Some(w) = self.world.wins.get(&wid) else { return };
-        let app = self.world.apps.get(&w.pid).cloned().unwrap_or_default();
-        let has = |s: &str, part: &Option<String>| part.as_ref().is_none_or(|p| s.to_lowercase().contains(&p.to_lowercase()));
-        let hit = |r: &&config::Rule| r.app_id.as_ref().is_none_or(|i| *i == app.bundle) && has(&app.name, &r.app_name) && has(&w.title, &r.title);
-        let run: Vec<Command> = self.world.cfg.rules.iter().filter(hit).flat_map(|r| r.run.clone()).collect();
-        for c in run {
-            self.world.apply_to(wid, &c);
         }
     }
 

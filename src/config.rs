@@ -5,7 +5,7 @@ use crate::geom::{Axis, Dir, Point, Rect};
 use crate::motion::{Curve, Entry, Motion, Switch, Turn, Way};
 use crate::toml::{self, Table, Value};
 use crate::tree::{Insert, Layout};
-use crate::world::Monitor;
+use crate::world::{App, Monitor};
 use std::path::PathBuf;
 
 pub const DEFAULT: &str = include_str!("../config/tilescape.toml");
@@ -54,6 +54,11 @@ pub struct Rule {
     pub app_id: Option<String>,
     pub app_name: Option<String>,
     pub title: Option<String>,
+    pub workspace: Option<String>,
+    /// Only for windows that Tilescape finds when it starts, or only for later ones.
+    pub startup: Option<bool>,
+    /// Look at the rules below, too.
+    pub further: bool,
     pub run: Vec<Command>,
 }
 
@@ -100,6 +105,21 @@ impl Config {
         let [l, t, r, b] = [0, 1, 2, 3].map(|i| self.outer[i].on(m));
         let v = m.visible;
         Rect::new(v.x + l, v.y + t, (v.w - l - r).max(1.0), (v.h - t - b).max(1.0))
+    }
+    /// What to do with a new window. The first rule that fits decides, unless it says to go on.
+    pub fn rules_for(&self, app: &App, title: &str, ws: &str, starting: bool) -> Vec<Command> {
+        let has = |s: &str, part: &Option<String>| part.as_ref().is_none_or(|p| s.to_lowercase().contains(&p.to_lowercase()));
+        let mut run = vec![];
+        for r in &self.rules {
+            let fits = r.app_id.as_ref().is_none_or(|i| *i == app.bundle) && has(&app.name, &r.app_name) && has(title, &r.title);
+            if fits && r.workspace.as_ref().is_none_or(|w| w == ws) && r.startup.is_none_or(|s| s == starting) {
+                run.extend(r.run.iter().cloned());
+                if !r.further {
+                    break;
+                }
+            }
+        }
+        run
     }
     pub fn bindings(&self, mode: &str) -> &[Binding] {
         self.modes.iter().find(|m| m.0 == mode).map_or(&[], |m| &m.1)
@@ -225,11 +245,24 @@ impl<'a> Reader<'a> {
         let mut rules = vec![];
         for v in self.user.get("on-window-detected").and_then(Value::arr).unwrap_or(&[]) {
             let Some(t) = v.table() else { continue };
+            const KNOWN: [&str; 5] = ["app-id", "app-name-regex-substring", "window-title-regex-substring", "workspace", "during-aerospace-startup"];
+            let clear = match t.get("if") {
+                None => true,
+                Some(Value::Table(c)) => c.0.iter().all(|(k, v)| KNOWN.contains(&k.as_str()) && if k == KNOWN[4] { v.bool().is_some() } else { v.str().is_some() }),
+                Some(_) => false, // A command, in newer versions of AeroSpace.
+            };
+            if !clear {
+                self.warnings.push("on-window-detected: 'if' not understood; the rule is left out".into()); // Not applied to every window.
+                continue;
+            }
             let cond = |k: &str| dig(t, &["if", k]).and_then(Value::str).map(String::from);
             rules.push(Rule {
                 app_id: cond("app-id"),
                 app_name: cond("app-name-regex-substring"),
                 title: cond("window-title-regex-substring"),
+                workspace: cond("workspace"),
+                startup: dig(t, &["if", "during-aerospace-startup"]).and_then(Value::bool),
+                further: t.get("check-further-callbacks").and_then(Value::bool) == Some(true),
                 run: self.commands("on-window-detected", t.get("run")),
             });
         }
@@ -499,6 +532,28 @@ mod tests {
         let c = parse("accordion-padding = 'x'\n[border]\nactive = 'red'\n[mode.main.binding]\nalt-foo = 'close'\nalt-a = 'clothes'").unwrap();
         assert_eq!(c.accordion, 30.0);
         assert_eq!(c.warnings.len(), 4, "{:?}", c.warnings);
+    }
+
+    #[test]
+    fn the_first_rule_that_fits_decides() {
+        let rule = |cond: &str, run: &str| format!("[[on-window-detected]]\n{cond}\nrun = 'move-node-to-workspace {run}'\n");
+        let text = [
+            rule("if.app-id = 'a.b'\nif.during-aerospace-startup = true", "S"),
+            rule("if.app-id = 'a.b'\nif.workspace = '3'\ncheck-further-callbacks = true", "T"),
+            rule("if.app-name-regex-substring = 'mail'", "M"),
+            rule("if = 'test %{app-bundle-id} = x'", "X"),
+            rule("if.app-od = 'x'", "Y"),
+            rule("", "Z"),
+        ];
+        let c = parse(&text.concat()).unwrap();
+        assert_eq!(c.warnings.len(), 2, "{:?}", c.warnings);
+        let to = |bundle: &str, name: &str, ws: &str, starting: bool| {
+            let app = App { bundle: bundle.into(), name: name.into(), hidden: false };
+            let go = |c: Command| if let Command::ToWorkspace { to: WsRef::Name(n), .. } = c { n } else { unreachable!() };
+            c.rules_for(&app, "", ws, starting).into_iter().map(go).collect::<String>()
+        };
+        assert_eq!((to("a.b", "", "1", true), to("a.b", "", "1", false), to("a.b", "", "3", false)), ("S".into(), "Z".into(), "TZ".into()));
+        assert_eq!((to("c", "The Mail", "1", false), to("x", "", "1", false)), ("M".into(), "Z".into()));
     }
 
     #[test]
