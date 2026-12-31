@@ -16,6 +16,7 @@ use crate::world::{self, Effect, Kind, Report, Shown, Verdict, World};
 use crate::{aerospace, ipc, query, screen};
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
+use std::os::unix::process::CommandExt;
 use std::sync::{Mutex, OnceLock, mpsc};
 use std::time::{Duration, Instant};
 
@@ -155,12 +156,12 @@ fn aerospace_is_running() -> bool {
 }
 
 pub fn run(answer_aerospace: bool) -> Result<(), String> {
+    stop_on_signals(); // Before there is any other thread: one that does not block them would let them end Tilescape on the spot.
     if std::env::var_os("TILESCAPE_HANDS_OFF").is_none() && aerospace_is_running() {
         return Err("AeroSpace is running; quit it first".into());
     }
     ipc::serve()?;
     let answering = answer_aerospace && aerospace::serve().inspect_err(|e| eprintln!("tilescape: the aerospace command will not work: {e}")).is_ok();
-    stop_on_signals();
     let app = msg!(Id; ffi::class(c"NSApplication"), c"sharedApplication");
     // "Prohibited" apps cannot be activated, so starting Tilescape never takes the keyboard. It becomes an
     // accessory (able to hold the keyboard on an empty workspace) once it is running; in the sandbox, never.
@@ -183,25 +184,21 @@ pub fn run(answer_aerospace: bool) -> Result<(), String> {
     Ok(())
 }
 
+unsafe extern "C" {
+    fn pthread_sigmask(how: i32, s: *const u32, old: *mut u32) -> i32;
+    fn sigwait(s: *const u32, sig: *mut i32) -> i32;
+}
+
 /// Turn SIGTERM and SIGINT into an orderly stop that brings every window back on screen.
 fn stop_on_signals() {
-    unsafe extern "C" {
-        fn sigemptyset(s: *mut u32) -> i32;
-        fn sigaddset(s: *mut u32, sig: i32) -> i32;
-        fn pthread_sigmask(how: i32, s: *const u32, old: *mut u32) -> i32;
-        fn sigwait(s: *const u32, sig: *mut i32) -> i32;
-    }
-    let mut set = 0u32;
-    unsafe {
-        sigemptyset(&mut set);
-        for sig in [2, 15] {
-            sigaddset(&mut set, sig);
-        }
-        pthread_sigmask(1, &set, std::ptr::null_mut());
-    }
+    let set = 1u32 << (15 - 1) | 1 << (2 - 1);
+    unsafe { pthread_sigmask(1, &set, std::ptr::null_mut()) };
     let wait = move || {
         let mut sig = 0;
         unsafe { sigwait(&set, &mut sig) };
+        if MAIN.get().is_none() {
+            std::process::exit(1); // Still waiting for the permission, with no window moved and nobody to read events.
+        }
         post(Event::Stop(1));
     };
     std::thread::Builder::new().name("signals".into()).stack_size(64 << 10).spawn(wait).expect("a thread");
@@ -656,13 +653,11 @@ impl App {
         }
         let env = [("FOCUSED_WORKSPACE", self.world.focused_ws().to_string()), ("PREV_WORKSPACE", self.world.previous_ws().to_string())];
         let run = move || {
-            let path = std::env::var("PATH").unwrap_or_default();
-            let mut c = std::process::Command::new(&argv[0]);
-            c.args(&argv[1..]).env("PATH", format!("/opt/homebrew/bin:/opt/homebrew/sbin:/usr/local/bin:{path}"));
+            let mut c = program(&argv);
             for (k, v) in env {
                 c.env(format!("TILESCAPE_{k}"), &v).env(format!("AEROSPACE_{k}"), &v);
             }
-            if let Err(e) = c.stdin(std::process::Stdio::null()).status() {
+            if let Err(e) = c.status() {
                 eprintln!("tilescape: {}: {e}", argv[0]);
             }
         };
@@ -987,6 +982,21 @@ impl App {
     }
 }
 
+/// A program for `exec`. Tilescape blocks two signals, which programs inherit: without this, neither `kill` nor
+/// Ctrl-C would end them.
+fn program(argv: &[String]) -> std::process::Command {
+    let path = std::env::var("PATH").unwrap_or_default();
+    let mut c = std::process::Command::new(&argv[0]);
+    c.args(&argv[1..]).env("PATH", format!("/opt/homebrew/bin:/opt/homebrew/sbin:/usr/local/bin:{path}")).stdin(std::process::Stdio::null());
+    unsafe {
+        c.pre_exec(|| {
+            pthread_sigmask(3, &0, std::ptr::null_mut());
+            Ok(())
+        })
+    };
+    c
+}
+
 fn s_rect(sent: &mut HashMap<Wid, Sent>, wid: Wid, rect: Rect) {
     if let Some(s) = sent.get_mut(&wid) {
         s.rect = rect;
@@ -1015,3 +1025,18 @@ fn boot_line() -> String {
     format!("boot {}\n", String::from_utf8_lossy(&id).trim_end_matches('\0'))
 }
 
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn programs_can_be_ended() {
+        use std::os::unix::process::ExitStatusExt;
+        // As in Tilescape itself.
+        unsafe { pthread_sigmask(1, &(1 << 14 | 1 << 1), std::ptr::null_mut()) };
+        for (name, number) in [("TERM", 15), ("INT", 2)] {
+            let s = program(&["/bin/sh".into(), "-c".into(), format!("kill -{name} $$; echo still here")]).status().unwrap();
+            assert_eq!(s.signal(), Some(number));
+        }
+    }
+}
