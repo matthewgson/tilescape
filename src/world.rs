@@ -1384,4 +1384,129 @@ mod tests {
         run(&mut w, "workspace 9");
         assert!(w.run(&command::parse("move-workspace-to-monitor --wrap-around next").unwrap()).is_err());
     }
+
+    /// Thousands of random events and commands: no window is lost or shown twice, and every tile is on its screen.
+    #[test]
+    fn random_events_never_lose_a_window() {
+        let mut seed = 0x2545_F491_4F6C_DD1Du64;
+        let mut rnd = move |n: usize| {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            (seed % n as u64) as usize
+        };
+        const DIRS: [&str; 4] = ["left", "down", "up", "right"];
+        const PLAIN: [&str; 24] = [
+            "layout tiles horizontal vertical", "layout accordion horizontal vertical", "layout floating tiling", "layout v_accordion", "fullscreen", "balance-sizes",
+            "flatten-workspace-tree", "workspace-back-and-forth", "workspace next", "workspace prev", "focus-back-and-forth", "focus dfs-next", "focus dfs-prev",
+            "focus-monitor next", "focus-monitor --wrap-around left", "move-node-to-monitor --wrap-around next", "move-node-to-monitor --focus-follows-window right",
+            "move-workspace-to-monitor --wrap-around next", "resize smart +70", "resize smart -300", "resize width 200", "resize height +5000", "resize smart-opposite -40", "mode main",
+        ];
+        const NAMES: [&str; 6] = ["1", "2", "9", "web", "x", "0"];
+        let c = "persistent-workspaces = ['1','2','9','A']\n[tilescape]\ninsert = 'dwindle'\n[workspace-to-monitor-force-assignment]\n9 = 'built-in'";
+        let small = || mon(3, "Side", Rect::new(-1080.0, -200.0, 1080.0, 1920.0));
+        let alone = || Monitor { main: true, ..mon(2, "Built-in Retina Display", Rect::new(0.0, 0.0, 1728.0, 1117.0)) };
+        for round in 0..150 {
+            let mut cfg = config::parse(c).unwrap();
+            if round % 2 == 0 {
+                cfg.insert = crate::tree::Insert::Even;
+            }
+            let (mut w, mut t, mut next) = (World::new(cfg, vec![big(), laptop()]), Instant::now(), 1);
+            let mut open: HashMap<i32, Vec<Report>> = HashMap::new();
+            for pid in 1..=3 {
+                w.apps.insert(pid, App::default());
+            }
+            for _ in 0..150 {
+                t += Duration::from_millis(rnd(900) as u64);
+                let pid = 1 + rnd(3) as i32;
+                let list = open.entry(pid).or_default();
+                let mut ids: Vec<Wid> = w.wins.keys().copied().collect();
+                ids.sort_unstable(); // The same every time.
+                let any = (!ids.is_empty()).then(|| ids[rnd(ids.len())]);
+                match rnd(16) {
+                    0..=3 if list.len() < 5 => {
+                        let kind = if rnd(4) == 0 { Kind::Float } else { Kind::Tile };
+                        list.push(Report { frame: Rect::new(rnd(3000) as f64, rnd(1200) as f64, 100.0 + rnd(900) as f64, 100.0 + rnd(700) as f64), ..rep(next, kind) });
+                        next += 1;
+                    }
+                    4 if !list.is_empty() => drop(list.remove(rnd(list.len()))),
+                    5 if !list.is_empty() => {
+                        let i = rnd(list.len());
+                        (list[i].minimized, list[i].native_full) = [(true, false), (false, true), (false, false), (false, false)][rnd(4)];
+                    }
+                    6 => w.app_hidden(pid, rnd(2) == 0, t),
+                    7 => w.set_monitors(match rnd(5) {
+                        0 => vec![],
+                        1 => vec![alone()],
+                        2 => vec![big()],
+                        3 => vec![big(), laptop(), small()],
+                        _ => vec![laptop(), big()],
+                    }),
+                    8 => {
+                        if let Some(a) = any {
+                            w.native_focus(a, rnd(4) > 0, t);
+                        }
+                    }
+                    9 => {
+                        if let Some(a) = any {
+                            let p = Point { x: rnd(5000) as f64 - 1000.0, y: rnd(2000) as f64 - 300.0 };
+                            if w.wins[&a].kind == Kind::Float { w.floated(a, Rect::new(p.x, p.y, 300.0, 200.0)) } else { w.dropped(a, p) }
+                        }
+                    }
+                    10 => {
+                        if let Some(a) = any {
+                            w.mins.insert(a, (rnd(900) as f64, rnd(900) as f64));
+                        }
+                    }
+                    11 => {
+                        let mut n = World::new(w.cfg.clone(), w.mons.clone());
+                        n.restore(&w.save());
+                        n.apps.clone_from(&w.apps);
+                        for (pid, list) in &open {
+                            n.sync_app(*pid, list, t);
+                        }
+                        n.forget_missing();
+                        w = n;
+                    }
+                    k => {
+                        let c = match k {
+                            12 => format!("workspace {}", NAMES[rnd(6)]),
+                            13 => format!("move-node-to-workspace {}", NAMES[rnd(6)]),
+                            14 => format!("{} {}", ["focus", "move", "join-with"][rnd(3)], DIRS[rnd(4)]),
+                            _ => PLAIN[rnd(PLAIN.len())].into(),
+                        };
+                        let _ = w.run(&command::parse(&c).unwrap());
+                    }
+                }
+                w.sync_app(pid, &open[&pid], t);
+
+                let p = w.place();
+                let mut placed: Vec<Wid> = p.shown.iter().map(|s| s.wid).chain(p.parked.iter().map(|p| p.0)).collect();
+                let mut want: Vec<Wid> = w.wins.keys().copied().filter(|x| w.on_desk(*x)).collect();
+                placed.sort_unstable();
+                want.sort_unstable();
+                assert_eq!(placed, want, "each window is somewhere, once");
+                assert_eq!(w.wins.len(), open.values().map(Vec::len).sum::<usize>());
+                for (id, x) in &w.wins {
+                    let homes: Vec<(&str, Kind)> = w.wss.iter().flat_map(|s| {
+                        let tiles = s.tree.windows().into_iter().filter(|x| x == id).map(|_| (s.name.as_str(), Kind::Tile));
+                        tiles.chain(s.floats.iter().filter(|x| *x == id).map(|_| (s.name.as_str(), Kind::Float))).collect::<Vec<_>>()
+                    }).collect();
+                    assert_eq!(homes, [(x.ws.as_str(), x.kind)]);
+                }
+                w.wss.iter().for_each(|s| s.tree.check());
+                for s in p.shown.iter().filter(|s| !s.float) {
+                    let area = w.cfg.area(w.mon(s.mon));
+                    assert!(s.rect.w >= 1.0 && s.rect.h >= 1.0 && area.union(&s.rect).near(&area, 0.51), "{s:?} outside {area:?}");
+                }
+                for (id, r) in &p.parked {
+                    let seen: f64 = w.mons.iter().map(|m| m.frame.overlap(r)).sum();
+                    assert!(seen <= 1.0, "{id} parked in sight: {r:?}");
+                }
+                assert!(w.mons.iter().all(|m| w.ws(w.active_on(m.id)).is_some_and(|s| s.mon == m.id)));
+                assert!(w.visible(w.focused_ws()));
+                assert!(w.focused().is_none_or(|f| w.on_desk(f) && w.wins[&f].ws == w.focus_ws));
+            }
+        }
+    }
 }
