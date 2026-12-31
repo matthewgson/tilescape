@@ -125,7 +125,7 @@ pub mod tests {
 
     pub fn world() -> World {
         let f = Rect::new(0.0, 0.0, 1000.0, 800.0);
-        let m = Monitor { id: 3, key: "k".into(), name: "Screen".into(), builtin: true, main: true, frame: f, visible: f };
+        let m = Monitor { id: 3, number: 1, key: "k".into(), name: "Screen".into(), builtin: true, main: true, frame: f, visible: f };
         let mut w = World::new(crate::config::parse("persistent-workspaces = ['1', '2']\n[mode.main.binding]\n[mode.service.binding]").unwrap(), vec![m]);
         w.apps.insert(7, crate::world::App { name: "App".into(), bundle: "a.b".into(), hidden: false });
         let r = Report { id: 10, title: "t".into(), kind: Kind::Tile, frame: f, minimized: false, native_full: false };

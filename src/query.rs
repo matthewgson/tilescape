@@ -159,7 +159,7 @@ mod tests {
     #[test]
     fn answers_like_aerospace() {
         let f = Rect::new(0.0, 0.0, 1000.0, 800.0);
-        let m = Monitor { id: 1, key: "k".into(), name: "Screen".into(), builtin: true, main: true, frame: f, visible: f };
+        let m = Monitor { id: 1, number: 1, key: "k".into(), name: "Screen".into(), builtin: true, main: true, frame: f, visible: f };
         let mut w = World::new(config::parse(config::DEFAULT).unwrap(), vec![m]);
         w.apps.insert(7, crate::world::App { name: "App".into(), bundle: "a.b".into(), hidden: false });
         let r = |id| Report { id, title: format!("t{id}"), kind: Kind::Tile, frame: f, minimized: false, native_full: false };

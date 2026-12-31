@@ -17,6 +17,7 @@ pub fn monitors() -> Vec<Monitor> {
             let v = msg!(Rect; s, c"visibleFrame");
             Monitor {
                 id,
+                number: 0,
                 key: ffi::display_key(id),
                 name: ffi::nsstring(msg!(Id; s, c"localizedName")),
                 builtin: ffi::is_builtin(id),

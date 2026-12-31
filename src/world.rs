@@ -14,6 +14,8 @@ use std::time::{Duration, Instant};
 #[derive(Clone, Debug, PartialEq)]
 pub struct Monitor {
     pub id: u32,
+    /// From left to right, starting at 1. Set by `World::set_monitors`.
+    pub number: usize,
     /// Stable across reconnects.
     pub key: String,
     pub name: String,
@@ -25,12 +27,13 @@ pub struct Monitor {
 }
 
 impl Monitor {
-    /// AeroSpace's monitor patterns: `main`, `built-in`, or part of the name.
+    /// AeroSpace's monitor patterns: `main`, `built-in`, a number from the left, or part of the name.
     pub fn matches(&self, pattern: &str) -> bool {
         match pattern {
             "main" => self.main,
             "secondary" => !self.main,
             "built-in" => self.builtin,
+            p if p.parse::<usize>().is_ok() => p.parse() == Ok(self.number),
             p => {
                 let p = p.trim_start_matches('^').trim_end_matches('$').to_lowercase();
                 self.name.to_lowercase().contains(&p)
@@ -294,6 +297,7 @@ impl World {
             return; // Asleep: keep everything until a display is back.
         }
         mons.sort_by(|a, b| (a.frame.x, a.frame.y).partial_cmp(&(b.frame.x, b.frame.y)).expect("finite"));
+        mons.iter_mut().zip(1..).for_each(|(m, n)| m.number = n);
         for m in &self.mons {
             let now = (m.key.clone(), self.active_on(m.id).to_string());
             self.showed.retain(|s| *s != now);
@@ -1040,7 +1044,7 @@ mod tests {
     use crate::{command, config};
 
     fn mon(id: u32, name: &str, frame: Rect) -> Monitor {
-        Monitor { id, key: name.into(), name: name.into(), builtin: name.contains("Built"), main: id == 1, frame, visible: frame }
+        Monitor { id, number: 0, key: name.into(), name: name.into(), builtin: name.contains("Built"), main: id == 1, frame, visible: frame }
     }
     fn big() -> Monitor {
         mon(1, "DELL U2723QE", Rect::new(0.0, 0.0, 2560.0, 1440.0))
@@ -1275,6 +1279,23 @@ mod tests {
         run(&mut w, "workspace R");
         w.set_monitors(vec![back(true), laptop()]);
         assert_eq!((w.active_on(7), on(&w, 2).as_str(), w.focused_ws()), ("R", "P0", "R"));
+    }
+
+    #[test]
+    fn monitors_go_by_number_from_the_left() {
+        // "1" and "2" are also in the name of the first one.
+        let c = "persistent-workspaces = ['A','B','C']\n[workspace-to-monitor-force-assignment]\nA = 1\nB = 2\nC = [3, '2']\n[gaps]\nouter.left = [{ monitor.2 = 50 }, 5]";
+        let mut w = World::new(config::parse(c).unwrap(), vec![laptop(), big()]);
+        let at = |w: &World| ["A", "B", "C"].map(|n| w.ws(n).unwrap().mon);
+        assert_eq!(at(&w), [1, 2, 2]);
+        assert_eq!([0, 1].map(|i| w.cfg.area(&w.mons[i]).x), [5.0, 2610.0]);
+        run(&mut w, "workspace A");
+        run(&mut w, "focus-monitor 2");
+        assert_eq!(w.focused_monitor(), 2);
+        // Another one to the left of both.
+        w.set_monitors(vec![big(), laptop(), mon(3, "Side", Rect::new(-1000.0, 0.0, 1000.0, 1440.0))]);
+        assert_eq!(at(&w), [3, 1, 2]);
+        assert!(big().matches("U2723") && !big().matches("2723"), "a bare number is a place, never a model");
     }
 
     #[test]
