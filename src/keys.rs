@@ -35,7 +35,7 @@ extern "C" fn pressed(_: Id, event: Id, _: Id) -> i32 {
     if e != 0 || k.signature != TILESCAPE {
         return -9874; // Not ours: pass it on.
     }
-    post(Event::Key { index: k.id as usize, down: unsafe { GetEventKind(event) } == 5 });
+    post(Event::Key { keys: k.id, down: unsafe { GetEventKind(event) } == 5 });
     0
 }
 
@@ -56,9 +56,9 @@ impl Keys {
             unsafe { UnregisterEventHotKey(k) };
         }
         let mut taken = vec![];
-        for (i, b) in bindings.iter().enumerate() {
+        for b in bindings {
             let mut out = NIL;
-            let id = KeyId { signature: TILESCAPE, id: i as u32 };
+            let id = KeyId { signature: TILESCAPE, id: b.keys() };
             let e = unsafe { RegisterEventHotKey(b.key, b.mods, id, GetEventDispatcherTarget(), 0, &mut out) };
             if e == 0 {
                 self.0.push(out);

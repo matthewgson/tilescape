@@ -18,6 +18,13 @@ pub struct Binding {
     pub run: Vec<Command>,
 }
 
+impl Binding {
+    /// The modifiers and the key as one number.
+    pub fn keys(&self) -> u32 {
+        self.mods | self.key
+    }
+}
+
 /// A number that may differ per monitor: the first matching pattern wins.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct PerMonitor {
@@ -96,6 +103,11 @@ impl Config {
     }
     pub fn bindings(&self, mode: &str) -> &[Binding] {
         self.modes.iter().find(|m| m.0 == mode).map_or(&[], |m| &m.1)
+    }
+
+    /// What these keys do. A press can wait while the mode changes, so it must not mean a place in some list.
+    pub fn bound(&self, mode: &str, keys: u32) -> Option<&Binding> {
+        self.bindings(mode).iter().find(|b| b.keys() == keys)
     }
 
     /// Where the key of a workspace is: the one that switches to it, else the one it is named after.
@@ -469,6 +481,17 @@ mod tests {
         assert_eq!(c.border, 2.0);
         assert_eq!(c.outer[1], PerMonitor { rules: vec![("Built-in".into(), 2.0)], default: 34.0 });
         assert!(parse("a = 1").unwrap().bindings("main").len() > 20);
+    }
+
+    #[test]
+    fn a_press_keeps_its_meaning_when_the_mode_changes() {
+        let c = parse(DEFAULT).unwrap();
+        let run = |mode: &str, k: &str| hotkey(k).ok().and_then(|(m, k)| c.bound(mode, m | k)).map(|b| b.run.clone());
+        // Both are the fourth of their list. Pressed right after alt-shift-;, the first one closed all other windows.
+        assert_eq!((c.bindings("main")[3].text.as_str(), c.bindings("service")[3].text.as_str()), ("alt-j", "backspace"));
+        assert_eq!(run("main", "alt-j"), Some(vec![Command::Focus(Dir::Down)]));
+        assert_eq!(run("service", "alt-j"), None);
+        assert_eq!(run("service", "alt-shift-j"), Some(vec![Command::Join(Dir::Down), Command::Mode("main".into())]));
     }
 
     #[test]

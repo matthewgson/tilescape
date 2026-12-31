@@ -29,7 +29,7 @@ pub enum Event {
     Frame { wid: Wid, rect: Rect },
     /// A window was moved as asked; `rect` is what it settled for.
     Placed { wid: Wid, seq: u64, rect: Option<Rect> },
-    Key { index: usize, down: bool },
+    Key { keys: u32, down: bool },
     Cli { args: Vec<String>, reply: mpsc::Sender<ipc::Reply> },
     Subscribe(Subscriber),
     /// The main loop is running.
@@ -129,7 +129,8 @@ pub struct App {
     front: i32,
     keyboard: Option<Wid>,
     desk: Id,
-    held: Option<(usize, Instant)>,
+    /// The keys being held, and when to repeat what they do.
+    held: Option<(u32, Instant)>,
     /// Startup: apps that have not reported yet, and when to stop waiting for them.
     starting: Option<(HashSet<i32>, Instant)>,
     /// Timed jobs.
@@ -354,6 +355,7 @@ impl App {
         if self.hands_off {
             return;
         }
+        self.held = None; // Nobody will hear of the release.
         let list = if self.world.enabled { self.world.cfg.bindings(&self.world.mode) } else { &[] };
         let taken = self.keys.set(list);
         if !taken.is_empty() {
@@ -376,10 +378,10 @@ impl App {
     fn handle(&mut self, e: Event) {
         let now = Instant::now();
         match e {
-            Event::Key { index, down: true } => {
-                let Some(b) = self.world.cfg.bindings(&self.world.mode).get(index).cloned() else { return };
+            Event::Key { keys, down: true } => {
+                let Some(b) = self.world.cfg.bound(&self.world.mode, keys).cloned() else { return };
                 if b.run.iter().any(Command::repeats) {
-                    self.held = Some((index, now + Duration::from_millis(300)));
+                    self.held = Some((keys, now + Duration::from_millis(300)));
                 }
                 self.run(&b.run);
                 self.say(|| format!("key {} handled in {:?}", b.text, now.elapsed()));
@@ -457,6 +459,7 @@ impl App {
             // Apps only list the windows of the Space that is showing.
             Event::SpaceChanged => self.workers.values().for_each(|w| w.send(Req::Sync)),
             Event::Woke => {
+                self.held = None;
                 self.rescreen = Some(now + Duration::from_millis(500));
                 self.reapply = Some(now + Duration::from_secs(2));
             }
@@ -608,7 +611,6 @@ impl App {
                 Effect::Exec(s) => self.exec(vec!["/bin/bash".into(), "-c".into(), s]),
                 Effect::Mouse { window, lazy } => self.move_mouse(window, lazy),
                 Effect::ModeChanged => {
-                    self.held = None;
                     self.bind_keys();
                     let hook = self.world.cfg.on_mode_changed.clone();
                     self.run(&hook);
@@ -695,9 +697,9 @@ impl App {
         if due(&mut self.save_at) {
             self.save();
         }
-        if let Some((index, at)) = self.held && at <= now {
-            let run = self.world.cfg.bindings(&self.world.mode).get(index).map(|b| b.run.clone()).unwrap_or_default();
-            self.held = Some((index, now + Duration::from_millis(45)));
+        if let Some((keys, at)) = self.held && at <= now {
+            let run = self.world.cfg.bound(&self.world.mode, keys).map(|b| b.run.clone()).unwrap_or_default();
+            self.held = Some((keys, now + Duration::from_millis(45)));
             self.run(&run);
         }
         if self.starting.as_ref().is_some_and(|(w, t)| w.is_empty() || *t <= now) {
