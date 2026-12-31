@@ -958,6 +958,21 @@ impl World {
         spots.min_by(|a, b| seen(&a.1).total_cmp(&seen(&b.1)).then(a.0.cmp(&b.0))).expect("at least one monitor").1
     }
 
+    /// Where parked windows go when Tilescape stops. `real` tells where a window is now: one whose app was hidden
+    /// while it was parked is still in its corner, and would come back there.
+    pub fn unparked(&mut self, real: impl Fn(Wid) -> Option<Rect>) -> Vec<(Wid, Rect)> {
+        let mut all = self.place().parked;
+        let sight = |r: &Rect| self.mons.iter().map(|m| m.frame.overlap(r)).sum::<f64>();
+        let away = self.wins.keys().filter(|w| !self.on_desk(**w));
+        all.extend(away.filter_map(|w| Some((*w, real(*w).filter(|r| sight(r) < r.w * r.h / 10.0)?))));
+        for (wid, r) in &mut all {
+            let w = &self.wins[wid];
+            let area = self.cfg.area(self.mon(self.ws(&w.ws).map_or(0, |w| w.mon)));
+            *r = if w.kind == Kind::Float { w.float } else { Rect { x: area.x, y: area.y, ..*r }.clamp_into(&area) };
+        }
+        all
+    }
+
     // --- Keeping the layout across restarts -------------------------------------------------
 
     pub fn save(&self) -> String {
@@ -1157,6 +1172,26 @@ mod tests {
         assert_eq!(w.place(), before);
         w.sync_app(11, &[Report { minimized: true, ..rep(2, Kind::Tile) }], Instant::now());
         assert_eq!(w.place().shown.len(), 2);
+    }
+
+    #[test]
+    fn stopping_brings_every_window_back_in_sight() {
+        let mut w = world();
+        for (pid, id) in [(10, 1), (11, 2), (12, 3)] {
+            w.apps.insert(pid, App::default());
+            open(&mut w, pid, &[id]);
+        }
+        run(&mut w, "workspace 3");
+        let corner: HashMap<Wid, Rect> = w.place().parked.into_iter().collect();
+        w.app_hidden(11, true, Instant::now()); // In its corner.
+        run(&mut w, "workspace 1");
+        w.app_hidden(12, true, Instant::now()); // In its place.
+        run(&mut w, "workspace 3");
+        let at = |id| Some(if id == 3 { Rect::new(1700.0, 6.0, 800.0, 1400.0) } else { corner[&id] });
+        let mut back = w.unparked(at);
+        back.sort_by_key(|b| b.0);
+        assert_eq!(back.iter().map(|b| b.0).collect::<Vec<_>>(), [1, 2]);
+        assert!(back.iter().all(|(_, r)| big().frame.overlap(r) == r.w * r.h), "{back:?}");
     }
 
     #[test]

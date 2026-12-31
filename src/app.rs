@@ -941,14 +941,10 @@ impl App {
     fn unpark(&mut self) {
         self.fx.clear();
         let mut waiting = HashSet::new();
-        for (wid, r) in self.world.place().parked {
-            let w = &self.world.wins[&wid];
-            let mon = self.world.mon(self.world.ws(&w.ws).map_or(0, |w| w.mon));
-            let area = self.world.cfg.area(mon);
-            let at = if w.kind == Kind::Float { w.float } else { Rect::new(area.x, area.y, r.w, r.h).clamp_into(&area) };
+        for (wid, rect) in self.world.unparked(ffi::window_bounds) {
             self.seq += 1;
             waiting.insert(self.seq);
-            self.send(wid, Req::SetFrame { wid, rect: at, seq: self.seq, quick: false });
+            self.send(wid, Req::SetFrame { wid, rect, seq: self.seq, quick: false });
         }
         let end = Instant::now() + Duration::from_millis(1500);
         while !waiting.is_empty() && Instant::now() < end {
