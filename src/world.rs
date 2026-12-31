@@ -74,6 +74,8 @@ pub struct Win {
     pub kind: Kind,
     /// Where a floating window belongs, in global points.
     pub float: Rect,
+    /// Where it last was in sight. In full screen, or with sizes of its own, that is not its tile.
+    pub real: Option<Rect>,
     pub minimized: bool,
     pub native_full: bool,
     pub full: bool,
@@ -391,7 +393,8 @@ impl World {
                 continue;
             }
             // Another native tab of the same window: it takes over the place of the one it hides.
-            let tab = gone.iter().position(|g| self.wins[g].kind == r.kind && self.last_rect(*g).is_some_and(|o| o.near(&r.frame, 3.0)));
+            let there = |g: &Wid| [self.last_rect(*g), self.wins[g].real].into_iter().flatten().any(|o| o.near(&r.frame, 3.0));
+            let tab = gone.iter().position(|g| self.wins[g].kind == r.kind && there(g));
             if let Some(i) = tab {
                 self.replace(gone.swap_remove(i), r);
                 continue;
@@ -447,6 +450,7 @@ impl World {
                 title: r.title.clone(),
                 kind,
                 float: r.frame.clamp_into(&area),
+                real: None,
                 minimized: r.minimized,
                 native_full: r.native_full,
                 full: false,
@@ -1151,6 +1155,22 @@ mod tests {
         assert!(fresh.is_empty());
         assert_eq!(at(&mut w, 7).unwrap().rect, spot);
         assert_eq!(w.place().shown.len(), 3);
+    }
+
+    #[test]
+    fn a_native_tab_is_known_by_where_the_window_really_is() {
+        let mut w = world();
+        open(&mut w, 10, &[1, 2, 3]);
+        run(&mut w, "focus left");
+        run(&mut w, "fullscreen");
+        // It fills the screen, but in whole lines of text.
+        let shown = Rect { h: 1420.0, ..at(&mut w, 2).unwrap().rect };
+        w.wins.entry(2).and_modify(|w| w.real = Some(shown));
+        let list = [rep(1, Kind::Tile), Report { frame: shown, ..rep(7, Kind::Tile) }, rep(3, Kind::Tile)];
+        assert!(w.sync_app(10, &list, Instant::now()).is_empty(), "no new window");
+        assert_eq!((w.focused(), w.wins[&7].full), (Some(7), true));
+        run(&mut w, "fullscreen off");
+        assert_eq!(w.ws("1").unwrap().tree.windows(), [1, 7, 3]);
     }
 
     #[test]

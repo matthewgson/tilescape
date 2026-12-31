@@ -510,6 +510,8 @@ impl App {
             return;
         }
         let was = std::mem::replace(&mut s.got, rect);
+        let real = Some(rect).filter(|_| !s.parked);
+        self.world.wins.entry(wid).and_modify(|w| w.real = real);
         // Another window that moves meanwhile, because its app was slow, is not what the user holds.
         if ffi::mouse_down() && !s.parked && self.drag.as_ref().is_none_or(|d| d.wid == wid) {
             let resizing = self.drag.as_ref().is_some_and(|d| d.wid == wid && d.resizing) || !rect.same_size(&was, 1.0);
@@ -563,6 +565,7 @@ impl App {
         s.settled = true;
         let parked = s.parked;
         self.fx.settled(wid, rect.filter(|_| !parked));
+        self.world.wins.entry(wid).and_modify(|w| w.real = rect.filter(|_| !parked));
         let (Some(got), false) = (rect, parked) else { return };
         s.got = got;
         let want = s.rect;
