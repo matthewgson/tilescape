@@ -2,7 +2,7 @@
 //! per-app workers, the stage and the keyboard focus. Everything here is on the main thread, and
 //! nothing here waits for another app.
 
-use crate::ax::{Req, Worker};
+use crate::ax::{self, Req, Worker};
 use crate::command::{self, Command};
 use crate::config::{self, Style};
 use crate::events::{Feed, Subscriber};
@@ -964,6 +964,7 @@ impl App {
             self.save();
             self.unpark();
         }
+        ax::finish(self.workers.drain().map(|w| w.1), Duration::from_millis(300));
         let _ = std::fs::remove_file(ipc::dir().join("tilescape.sock"));
         if self.answering {
             aerospace::stop();

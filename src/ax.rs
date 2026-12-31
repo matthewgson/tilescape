@@ -52,6 +52,19 @@ impl Worker {
     }
 }
 
+/// Let the workers finish, so that no app is left with a setting that one had changed for the moment (`calm_ui`).
+pub fn finish(all: impl Iterator<Item = Worker>, patience: Duration) -> bool {
+    let threads: Vec<_> = all.map(|w| Arc::downgrade(&w.0)).collect(); // Dropping a worker tells it to stop.
+    let end = Instant::now() + patience;
+    while threads.iter().any(|t| t.strong_count() > 0) {
+        if Instant::now() >= end {
+            return false; // Its app hangs.
+        }
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    true
+}
+
 impl Drop for Worker {
     fn drop(&mut self) {
         self.send(Req::Stop);
@@ -486,6 +499,12 @@ fn classify(t: &Traits) -> Option<Kind> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn workers_finish_when_told() {
+        let all: Vec<Worker> = (0..3).map(|_| Worker::start(std::process::id() as i32, String::new())).collect();
+        assert!(finish(all.into_iter(), Duration::from_secs(5)));
+    }
 
     #[test]
     fn sorts_windows_the_way_aerospace_does() {
